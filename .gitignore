@@ -1,0 +1,47 @@
+@'
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+credentials.json
+client_secret*.json
+token.json
+token.pickle
+token*.json
+secrets/
+*.pem
+*.key
+
+# Local databases and application data
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+data/
+
+# Legacy duplicate implementation
+university_outreach_gmail_connection/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+'@ | Set-Content -Encoding utf8 .gitignore
