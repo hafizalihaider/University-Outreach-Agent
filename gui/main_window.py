@@ -67,13 +67,14 @@ class MainWindow(QMainWindow):
         ),
     }
 
+    # Every navigation item has a distinct icon.
     NAVIGATION_ITEMS = [
         ("dashboard", "Dashboard"),
         ("university", "Universities"),
         ("mail", "Email Template"),
-        ("mail", "Bulk Email"),
-        ("mail", "Gmail Connection"),
-        ("send", "Gmail Drafts"),
+        ("send", "Bulk Email"),
+        ("outreach", "Gmail Connection"),
+        ("check", "Gmail Drafts"),
         ("history", "Activity History"),
     ]
 
@@ -84,7 +85,6 @@ class MainWindow(QMainWindow):
         self.activity_logger = ActivityLogger(database)
 
         self.navigation_buttons = []
-
         self.gmail_status_icon = None
         self.gmail_status_label = None
 
@@ -114,7 +114,6 @@ class MainWindow(QMainWindow):
         sidebar = self._build_sidebar()
 
         content_area = QWidget()
-
         content_layout = QVBoxLayout(content_area)
         content_layout.setContentsMargins(25, 17, 25, 22)
         content_layout.setSpacing(16)
@@ -227,9 +226,7 @@ class MainWindow(QMainWindow):
 
         logo_layout = QVBoxLayout(logo)
         logo_layout.setContentsMargins(0, 0, 0, 0)
-        logo_layout.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
+        logo_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         logo_icon = IconWidget(
             "outreach",
@@ -261,7 +258,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(brand)
         layout.addSpacing(30)
 
-        # NAVIGATION SECTION
+        # NAVIGATION
 
         section = QLabel("WORKSPACE")
         section.setObjectName("SidebarSection")
@@ -296,11 +293,9 @@ class MainWindow(QMainWindow):
             )
 
             button.setIconSize(QSize(22, 22))
-
             button.setCursor(
                 Qt.CursorShape.PointingHandCursor
             )
-
             button.setMinimumHeight(49)
             button.setCheckable(True)
             button.setChecked(index == 0)
@@ -327,12 +322,10 @@ class MainWindow(QMainWindow):
         gmail_heading = QHBoxLayout()
 
         self.gmail_status_icon = QLabel("●")
-
-        self.gmail_status_icon.setStyleSheet("""
-            color: #FFB45B;
-            font-size: 12px;
-            background: transparent;
-        """)
+        self.gmail_status_icon.setObjectName("GmailStatusIndicator")
+        self.gmail_status_icon.setStyleSheet(
+            "color: #FFB45B; font-size: 12px;"
+        )
 
         gmail_title = QLabel("GMAIL CONNECTION")
         gmail_title.setObjectName("GmailStatusTitle")
@@ -344,23 +337,21 @@ class MainWindow(QMainWindow):
         self.gmail_status_label = QLabel(
             "Checking connection..."
         )
-
         self.gmail_status_label.setObjectName(
             "GmailStatusDescription"
         )
-
         self.gmail_status_label.setWordWrap(True)
 
-        manage_button = QPushButton(
-            "Manage Connection"
+        manage_button = QPushButton("Manage Connection")
+        manage_button.setObjectName("SecondaryButton")
+        manage_button.setIcon(
+            make_icon("mail", "#9FC9E8", 18)
         )
-
-        manage_button.setMinimumHeight(31)
-
+        manage_button.setIconSize(QSize(17, 17))
+        manage_button.setMinimumHeight(36)
         manage_button.setCursor(
             Qt.CursorShape.PointingHandCursor
         )
-
         manage_button.clicked.connect(
             lambda: self.navigate_to(4)
         )
@@ -376,18 +367,8 @@ class MainWindow(QMainWindow):
         footer = QLabel(
             "UNIVERSITY OUTREACH AGENT  •  v1.0"
         )
-
-        footer.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-
-        footer.setStyleSheet("""
-            color: #60758F;
-            font-size: 9px;
-            font-weight: 700;
-            padding-top: 12px;
-            background: transparent;
-        """)
+        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        footer.setObjectName("SidebarFooter")
 
         layout.addWidget(footer)
 
@@ -406,7 +387,6 @@ class MainWindow(QMainWindow):
             return
 
         self.pages.setCurrentIndex(page_index)
-
         self._update_navigation_buttons(page_index)
 
         self.header_panel.set_page_info(
@@ -424,7 +404,6 @@ class MainWindow(QMainWindow):
             is_active = index == active_index
 
             button.setChecked(is_active)
-
             button.setObjectName(
                 "ActiveNavigation"
                 if is_active
@@ -480,11 +459,9 @@ class MainWindow(QMainWindow):
 
         if connected:
 
-            self.gmail_status_icon.setStyleSheet("""
-                color: #63D7A7;
-                font-size: 12px;
-                background: transparent;
-            """)
+            self.gmail_status_icon.setStyleSheet(
+                "color: #63D7A7; font-size: 12px;"
+            )
 
             self.gmail_status_label.setText(
                 email or "Connected"
@@ -492,11 +469,9 @@ class MainWindow(QMainWindow):
 
         else:
 
-            self.gmail_status_icon.setStyleSheet("""
-                color: #FFB45B;
-                font-size: 12px;
-                background: transparent;
-            """)
+            self.gmail_status_icon.setStyleSheet(
+                "color: #FFB45B; font-size: 12px;"
+            )
 
             self.gmail_status_label.setText(
                 "Not connected"
@@ -538,7 +513,6 @@ class MainWindow(QMainWindow):
         self.dashboard.refresh()
 
         if self.email_template_page:
-
             self.email_template_page._load_universities()
             self.email_template_page.update_preview()
 

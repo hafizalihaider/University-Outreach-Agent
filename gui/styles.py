@@ -1,5 +1,9 @@
 
 APP_STYLE = """
+/* =========================================================
+   GLOBAL
+   ========================================================= */
+
 QWidget {
     background-color: #0B1220;
     color: #E5EDF8;
@@ -10,6 +14,10 @@ QWidget {
 QMainWindow {
     background-color: #0B1220;
 }
+
+/* =========================================================
+   SIDEBAR
+   ========================================================= */
 
 QFrame#Sidebar {
     background-color: #0D1829;
@@ -58,14 +66,31 @@ QLabel#SidebarSection {
     background: transparent;
 }
 
+QLabel#SidebarFooter {
+    color: #60758F;
+    font-size: 9px;
+    font-weight: 700;
+    padding-top: 12px;
+    background: transparent;
+}
+
+/* =========================================================
+   NAVIGATION BUTTONS
+   ========================================================= */
+
+QPushButton#Navigation,
+QPushButton#ActiveNavigation {
+    min-height: 23px;
+    border-radius: 10px;
+    text-align: left;
+    padding: 12px 14px;
+    font-size: 14px;
+}
+
 QPushButton#Navigation {
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 10px;
     color: #9CAFC7;
-    text-align: left;
-    padding: 13px 14px;
-    font-size: 14px;
     font-weight: 600;
 }
 
@@ -75,21 +100,39 @@ QPushButton#Navigation:hover {
     border: 1px solid #203B57;
 }
 
+QPushButton#Navigation:pressed {
+    background-color: #1C334D;
+}
+
 QPushButton#ActiveNavigation {
     background-color: #173653;
     border: 1px solid #285B80;
-    border-radius: 10px;
     color: #70D1FF;
-    text-align: left;
-    padding: 13px 14px;
-    font-size: 14px;
     font-weight: 700;
 }
+
+QPushButton#ActiveNavigation:hover {
+    background-color: #1B4162;
+    border-color: #34739D;
+}
+
+QPushButton#ActiveNavigation:pressed {
+    background-color: #214B6D;
+}
+
+/* =========================================================
+   GMAIL STATUS PANEL
+   ========================================================= */
 
 QFrame#GmailStatusPanel {
     background-color: #14243A;
     border: 1px solid #263E59;
     border-radius: 12px;
+}
+
+QLabel#GmailStatusIndicator {
+    background: transparent;
+    font-size: 12px;
 }
 
 QLabel#GmailStatusTitle {
@@ -104,6 +147,138 @@ QLabel#GmailStatusDescription {
     font-size: 11px;
     background: transparent;
 }
+
+/* =========================================================
+   SHARED BUTTON SYSTEM
+   Default QPushButton = secondary action.
+   ========================================================= */
+
+QPushButton {
+    background-color: #192A40;
+    border: 1px solid #29415D;
+    border-radius: 9px;
+    padding: 9px 15px;
+    min-height: 20px;
+    color: #EAF2FF;
+    font-size: 13px;
+    font-weight: 650;
+    spacing: 8px;
+}
+
+QPushButton:hover {
+    background-color: #243D5B;
+    border-color: #3A5D80;
+}
+
+QPushButton:pressed {
+    background-color: #12243A;
+    border-color: #315779;
+    padding-top: 10px;
+    padding-bottom: 8px;
+}
+
+QPushButton:focus {
+    border: 1px solid #59BCEB;
+}
+
+QPushButton:disabled {
+    background-color: #141F2E;
+    border: 1px solid #263447;
+    color: #60738A;
+}
+
+/* Primary action: save, generate, import, export confirmation. */
+
+QPushButton#PrimaryButton {
+    background-color: #147FC0;
+    color: #FFFFFF;
+    border: 1px solid #2498D7;
+    font-weight: 700;
+}
+
+QPushButton#PrimaryButton:hover {
+    background-color: #2299DE;
+    border-color: #55B8EA;
+}
+
+QPushButton#PrimaryButton:pressed {
+    background-color: #0F669D;
+}
+
+QPushButton#PrimaryButton:disabled {
+    background-color: #24445D;
+    border-color: #34536B;
+    color: #8199AE;
+}
+
+/* Secondary action: refresh, cancel, manage, ordinary controls. */
+
+QPushButton#SecondaryButton {
+    background-color: #192A40;
+    color: #DCE8F7;
+    border: 1px solid #29415D;
+}
+
+QPushButton#SecondaryButton:hover {
+    background-color: #243D5B;
+    border-color: #3A5D80;
+}
+
+/* Destructive action: delete, remove, discard. */
+
+QPushButton#DangerButton {
+    background-color: #40202C;
+    color: #FF9BA9;
+    border: 1px solid #743747;
+    font-weight: 700;
+}
+
+QPushButton#DangerButton:hover {
+    background-color: #592635;
+    border-color: #A64A60;
+    color: #FFD5DB;
+}
+
+QPushButton#DangerButton:pressed {
+    background-color: #321923;
+}
+
+QPushButton#DangerButton:disabled {
+    background-color: #281D27;
+    border-color: #49313D;
+    color: #80616C;
+}
+
+/* Compact icon-only action buttons. */
+
+QPushButton#IconButton {
+    background-color: #17283D;
+    border: 1px solid #2A425D;
+    border-radius: 8px;
+    padding: 5px;
+    min-width: 28px;
+    min-height: 28px;
+    max-width: 38px;
+    max-height: 38px;
+}
+
+QPushButton#IconButton:hover {
+    background-color: #25415F;
+    border-color: #4A7195;
+}
+
+QPushButton#IconButton:pressed {
+    background-color: #122238;
+}
+
+QPushButton#IconButton:disabled {
+    background-color: #141F2E;
+    border-color: #263447;
+}
+
+/* =========================================================
+   PAGE HEADERS AND TEXT
+   ========================================================= */
 
 QLabel#PageTitle {
     color: #F5F8FF;
@@ -146,6 +321,31 @@ QLabel#MetricValue {
     background: transparent;
 }
 
+QLabel#StatusName {
+    color: #C6D3E3;
+    font-size: 12px;
+    font-weight: 600;
+    background: transparent;
+}
+
+QLabel#StatusCount {
+    color: #F3F7FF;
+    font-size: 13px;
+    font-weight: 800;
+    background: transparent;
+}
+
+QLabel#DateLabel {
+    color: #A9BCD3;
+    font-size: 12px;
+    font-weight: 600;
+    background: transparent;
+}
+
+/* =========================================================
+   PANELS AND CARDS
+   ========================================================= */
+
 QFrame#Panel {
     background-color: #121F32;
     border: 1px solid #1D3048;
@@ -169,26 +369,9 @@ QLabel#MetricIconLabel {
     font-weight: 800;
 }
 
-QLabel#StatusName {
-    color: #C6D3E3;
-    font-size: 12px;
-    font-weight: 600;
-    background: transparent;
-}
-
-QLabel#StatusCount {
-    color: #F3F7FF;
-    font-size: 13px;
-    font-weight: 800;
-    background: transparent;
-}
-
-QLabel#DateLabel {
-    color: #A9BCD3;
-    font-size: 12px;
-    font-weight: 600;
-    background: transparent;
-}
+/* =========================================================
+   TABLES
+   ========================================================= */
 
 QTableWidget {
     background-color: transparent;
@@ -205,6 +388,11 @@ QTableWidget::item {
     border: none;
     padding: 10px 8px;
     color: #D5E0EE;
+}
+
+QTableWidget::item:selected {
+    background-color: #203F5D;
+    color: #FFFFFF;
 }
 
 QHeaderView {
@@ -226,28 +414,65 @@ QTableCornerButton::section {
     border: none;
 }
 
-QPushButton {
-    background-color: #192A40;
-    border: 1px solid #29415D;
-    border-radius: 9px;
-    padding: 10px 15px;
-    color: #EAF2FF;
-    font-weight: 600;
+/* =========================================================
+   INPUTS
+   ========================================================= */
+
+QLineEdit,
+QComboBox,
+QDateEdit,
+QSpinBox,
+QDoubleSpinBox,
+QTimeEdit {
+    background-color: #111F31;
+    color: #E5EDF8;
+    border: 1px solid #2A405B;
+    border-radius: 8px;
+    padding: 8px 10px;
+    selection-background-color: #24618A;
+    selection-color: #FFFFFF;
 }
 
-QPushButton:hover {
-    background-color: #243D5B;
+QLineEdit:hover,
+QComboBox:hover,
+QDateEdit:hover,
+QSpinBox:hover,
+QDoubleSpinBox:hover,
+QTimeEdit:hover {
+    border-color: #3C6387;
 }
 
-QPushButton#PrimaryButton {
-    background-color: #147FC0;
-    color: white;
-    border: 1px solid #2498D7;
+QLineEdit:focus,
+QComboBox:focus,
+QDateEdit:focus,
+QSpinBox:focus,
+QDoubleSpinBox:focus,
+QTimeEdit:focus {
+    border: 1px solid #48A9DB;
 }
 
-QPushButton#PrimaryButton:hover {
-    background-color: #2299DE;
+QLineEdit:disabled,
+QComboBox:disabled,
+QDateEdit:disabled,
+QSpinBox:disabled,
+QDoubleSpinBox:disabled,
+QTimeEdit:disabled {
+    color: #71839A;
+    background-color: #101A28;
+    border-color: #263447;
 }
+
+QComboBox QAbstractItemView {
+    background-color: #14243A;
+    color: #E5EDF8;
+    border: 1px solid #2A405B;
+    selection-background-color: #244B6D;
+    outline: none;
+}
+
+/* =========================================================
+   SCROLLBARS
+   ========================================================= */
 
 QScrollBar:vertical {
     background: transparent;
@@ -259,6 +484,10 @@ QScrollBar::handle:vertical {
     background: #405A78;
     border-radius: 3px;
     min-height: 25px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #58799D;
 }
 
 QScrollBar::add-line:vertical,
@@ -282,11 +511,19 @@ QScrollBar::handle:horizontal {
     border-radius: 3px;
 }
 
+QScrollBar::handle:horizontal:hover {
+    background: #58799D;
+}
+
 QScrollBar::add-line:horizontal,
 QScrollBar::sub-line:horizontal {
     width: 0;
     border: none;
 }
+
+/* =========================================================
+   DASHBOARD HEADER
+   ========================================================= */
 
 QFrame#DashboardHeader {
     background-color: #12243A;
