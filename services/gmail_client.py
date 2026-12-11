@@ -3,14 +3,18 @@
 Gmail OAuth and API client for University Outreach Agent.
 
 OAuth tokens are stored in the operating system credential vault through
-the keyring package. The Google OAuth client file remains local.
+keyring. Gmail drafts are managed directly through the Gmail API.
 """
 
 from __future__ import annotations
 
+import base64
 import json
+from email.header import decode_header, make_header
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+from datetime import datetime, timezone
 
 import keyring
 from google.auth.exceptions import RefreshError, GoogleAuthError
@@ -25,7 +29,6 @@ APP_NAME = "University Outreach Agent"
 KEYRING_SERVICE = "UniversityOutreachAgent.Gmail"
 KEYRING_USERNAME = "oauth_credentials"
 
-# Use Google's canonical scope URI for the email identity permission.
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
     "openid",
@@ -43,7 +46,7 @@ class GmailConnectionError(RuntimeError):
 
 
 class GmailClient:
-    """Manage a single Gmail account connection for this desktop app."""
+    """Manage Gmail authorization and Gmail draft operations."""
 
     def __init__(
         self,
@@ -138,6 +141,10 @@ class GmailClient:
         except keyring.errors.PasswordDeleteError:
             pass
 
+    # ---------------------------------------------------------
+    # OAUTH CONNECTION
+    # ---------------------------------------------------------
+
     def connect(self) -> str:
         """Authorize Gmail and return the verified account email."""
 
@@ -174,10 +181,7 @@ class GmailClient:
             self._credentials = credentials
             self._gmail_service = None
 
-            # Verify actual Gmail access before reporting success.
             email = self._fetch_profile_email()
-
-            # Save only after successful API verification.
             self._store_credentials(credentials)
 
             self._connected_email = email
@@ -294,7 +298,6 @@ class GmailClient:
 
             if credentials is None:
                 self._clear_local_session()
-
                 return {
                     "connected": False,
                     "email": None,
@@ -315,7 +318,6 @@ class GmailClient:
 
         except GmailConnectionError as error:
             self._clear_local_session()
-
             return {
                 "connected": False,
                 "email": None,
@@ -350,6 +352,317 @@ class GmailClient:
         self._gmail_service = None
         self._connected_email = None
 
+    # ---------------------------------------------------------
+    # GMAIL DRAFT OPERATIONS
+    # ---------------------------------------------------------
+
+    @staticmethod
+    def _decode_header_value(value: str | None) -> str:
+        if not value:
+            return ""
+
+        try:
+            return str(make_header(decode_header(value)))
+        except (ValueError, TypeError):
+            return value
+
+    @staticmethod
+    def _decode_body_data(data: str | None) -> str:
+        if not data:
+            return ""
+
+        try:
+            decoded = base64.urlsafe_b64decode(
+                data + "=" * (-len(data) % 4)
+            )
+            return decoded.decode("utf-8", errors="replace")
+        except (ValueError, TypeError):
+            return ""
+
+    @classmethod
+    def _extract_message_body(
+        cls,
+        payload: dict[str, Any],
+    ) -> tuple[str, str]:
+        """
+        Return (plain_text, html_text) from a Gmail message payload.
+
+        Multipart messages are traversed recursively.
+        """
+        plain_parts = []
+        html_parts = []
+
+        mime_type = payload.get("mimeType", "")
+        body_data = payload.get("body", {}).get("data")
+
+        if body_data:
+            decoded = cls._decode_body_data(body_data)
+
+            if mime_type == "text/plain":
+                plain_parts.append(decoded)
+            elif mime_type == "text/html":
+                html_parts.append(decoded)
+
+        for part in payload.get("parts", []):
+            plain, html = cls._extract_message_body(part)
+
+            if plain:
+                plain_parts.append(plain)
+
+            if html:
+                html_parts.append(html)
+
+        return (
+            "\n".join(plain_parts).strip(),
+            "\n".join(html_parts).strip(),
+        )
+
+    @classmethod
+    def _format_draft(
+        cls,
+        draft: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Convert a Gmail API draft response into application data."""
+
+        message = draft.get("message", {})
+        payload = message.get("payload", {})
+
+        headers = {}
+
+        for header in payload.get("headers", []):
+            name = header.get("name", "").lower()
+            value = cls._decode_header_value(header.get("value", ""))
+
+            if name:
+                headers[name] = value
+
+        plain_body, html_body = cls._extract_message_body(payload)
+
+        internal_date = message.get("internalDate")
+        created_at = None
+
+        if internal_date:
+            try:
+                created_at = datetime.fromtimestamp(
+                    int(internal_date) / 1000,
+                    tz=timezone.utc,
+                ).isoformat()
+            except (ValueError, TypeError, OSError):
+                created_at = None
+
+        return {
+            "id": draft.get("id"),
+            "message_id": message.get("id"),
+            "thread_id": message.get("threadId"),
+            "to": headers.get("to", ""),
+            "cc": headers.get("cc", ""),
+            "bcc": headers.get("bcc", ""),
+            "subject": headers.get("subject", "(No subject)"),
+            "date": headers.get("date", ""),
+            "created_at": created_at,
+            "snippet": message.get("snippet", ""),
+            "body": plain_body or html_body,
+            "html_body": html_body,
+        }
+
+    def list_drafts(
+        self,
+        max_results: int = 100,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Retrieve Gmail drafts and their message contents.
+
+        Gmail is the source of truth. This method does not use local
+        SQLite records to determine which drafts exist.
+        """
+        if not 1 <= max_results <= 500:
+            raise ValueError("max_results must be between 1 and 500.")
+
+        service = self._get_service()
+        drafts = []
+        page_token = None
+
+        try:
+            while len(drafts) < max_results:
+                remaining = max_results - len(drafts)
+
+                request_args = {
+                    "userId": "me",
+                    "maxResults": min(remaining, 500),
+                }
+
+                if query and query.strip():
+                    request_args["q"] = query.strip()
+
+                if page_token:
+                    request_args["pageToken"] = page_token
+
+                response = (
+                    service.users()
+                    .drafts()
+                    .list(**request_args)
+                    .execute()
+                )
+
+                for draft_item in response.get("drafts", []):
+                    draft_id = draft_item.get("id")
+
+                    if not draft_id:
+                        continue
+
+                    full_draft = (
+                        service.users()
+                        .drafts()
+                        .get(
+                            userId="me",
+                            id=draft_id,
+                            format="full",
+                        )
+                        .execute()
+                    )
+
+                    drafts.append(self._format_draft(full_draft))
+
+                    if len(drafts) >= max_results:
+                        break
+
+                page_token = response.get("nextPageToken")
+
+                if not page_token:
+                    break
+
+            return drafts
+
+        except GmailConnectionError:
+            raise
+        except HttpError as error:
+            raise GmailConnectionError(
+                self._format_google_error(error)
+            ) from error
+
+    def get_draft(self, draft_id: str) -> dict[str, Any]:
+        """Retrieve one complete Gmail draft by its Gmail draft ID."""
+
+        if not draft_id or not draft_id.strip():
+            raise ValueError("A Gmail draft ID is required.")
+
+        try:
+            response = (
+                self._get_service()
+                .users()
+                .drafts()
+                .get(
+                    userId="me",
+                    id=draft_id.strip(),
+                    format="full",
+                )
+                .execute()
+            )
+
+            return self._format_draft(response)
+
+        except GmailConnectionError:
+            raise
+        except HttpError as error:
+            raise GmailConnectionError(
+                self._format_google_error(error)
+            ) from error
+
+    def create_draft(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        cc: str = "",
+        bcc: str = "",
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a Gmail draft. This method never sends an email."""
+
+        if not to or not to.strip():
+            raise ValueError("A recipient email address is required.")
+
+        message = EmailMessage()
+        message["To"] = to.strip()
+
+        if cc and cc.strip():
+            message["Cc"] = cc.strip()
+
+        if bcc and bcc.strip():
+            message["Bcc"] = bcc.strip()
+
+        message["Subject"] = subject or ""
+        message.set_content(body or "")
+
+        encoded_message = base64.urlsafe_b64encode(
+            message.as_bytes()
+        ).decode("utf-8")
+
+        request_body = {
+            "message": {
+                "raw": encoded_message,
+            }
+        }
+
+        if thread_id:
+            request_body["message"]["threadId"] = thread_id
+
+        try:
+            response = (
+                self._get_service()
+                .users()
+                .drafts()
+                .create(
+                    userId="me",
+                    body=request_body,
+                )
+                .execute()
+            )
+
+            return self.get_draft(response["id"])
+
+        except GmailConnectionError:
+            raise
+        except HttpError as error:
+            raise GmailConnectionError(
+                self._format_google_error(error)
+            ) from error
+
+    def delete_draft(self, draft_id: str) -> bool:
+        """
+        Permanently delete a draft from Gmail.
+
+        This operation cannot be undone.
+        """
+        if not draft_id or not draft_id.strip():
+            raise ValueError("A Gmail draft ID is required.")
+
+        try:
+            (
+                self._get_service()
+                .users()
+                .drafts()
+                .delete(
+                    userId="me",
+                    id=draft_id.strip(),
+                )
+                .execute()
+            )
+
+            return True
+
+        except GmailConnectionError:
+            raise
+        except HttpError as error:
+            raise GmailConnectionError(
+                self._format_google_error(error)
+            ) from error
+
+    # ---------------------------------------------------------
+    # ERROR HANDLING
+    # ---------------------------------------------------------
+
     @staticmethod
     def _format_google_error(error: Exception) -> str:
         if isinstance(error, HttpError):
@@ -373,6 +686,12 @@ class GmailClient:
                     "Google rejected the authorization. Reconnect Gmail. "
                     + (message or "")
                 ).strip()
+
+            if status == 404:
+                return (
+                    "The requested Gmail draft was not found. It may have "
+                    "already been deleted."
+                )
 
             return f"Gmail API error (HTTP {status}): {message or error}"
 
