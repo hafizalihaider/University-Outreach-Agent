@@ -1,22 +1,22 @@
 
-"""
-Gmail OAuth and API client for University Outreach Agent.
-
-OAuth tokens are stored in the operating system credential vault through
-keyring. Gmail drafts are managed directly through the Gmail API.
-"""
-
 from __future__ import annotations
-
+import os
 import base64
+import hmac
 import json
+import threading
+import time
+import webbrowser
+
+from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
-from datetime import datetime, timezone
+from urllib.parse import parse_qs
 
 import keyring
+
 from google.auth.exceptions import RefreshError, GoogleAuthError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -24,10 +24,6 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-
-APP_NAME = "University Outreach Agent"
-KEYRING_SERVICE = "UniversityOutreachAgent.Gmail"
-KEYRING_USERNAME = "oauth_credentials"
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
@@ -40,48 +36,67 @@ DEFAULT_CREDENTIAL_PATHS = (
     Path(__file__).resolve().parents[1] / "config" / "credentials.json",
 )
 
+OAUTH_TIMEOUT_SECONDS = 300
+OAUTH_POLL_INTERVAL = 0.25
+
 
 class GmailConnectionError(RuntimeError):
-    """Raised when Gmail OAuth or API access cannot be completed."""
+    pass
+
+
+class QuietRequestHandler:
+    """Suppress routine HTTP callback server output."""
+
+    def __init__(self, *args, **kwargs):
+        from wsgiref.simple_server import WSGIRequestHandler
+        self._handler = WSGIRequestHandler(*args, **kwargs)
 
 
 class GmailClient:
-    """Manage Gmail authorization and Gmail draft operations."""
 
     def __init__(
         self,
         credentials_path: str | Path | None = None,
-        service_name: str = KEYRING_SERVICE,
-        username: str = KEYRING_USERNAME,
+        service_name: str = "UniversityOutreachAgent.Gmail",
+        username: str = "oauth_credentials",
     ):
         self.credentials_path = (
             Path(credentials_path).expanduser()
             if credentials_path
             else self._find_credentials_file()
         )
+
         self.service_name = service_name
         self.username = username
+
         self._credentials: Credentials | None = None
         self._gmail_service = None
         self._connected_email: str | None = None
+
+        self._oauth_cancel_event = threading.Event()
+        self._oauth_server = None
 
     @staticmethod
     def _find_credentials_file() -> Path:
         for candidate in DEFAULT_CREDENTIAL_PATHS:
             if candidate.is_file():
                 return candidate
+
         return DEFAULT_CREDENTIAL_PATHS[0]
 
-    @staticmethod
-    def _ensure_secure_keyring() -> None:
-        """Reject plaintext/fallback keyring backends."""
+    # -----------------------------------------------------
+    # KEYRING
+    # -----------------------------------------------------
+
+    def _ensure_secure_keyring(self):
         backend = keyring.get_keyring()
+
         backend_name = (
             f"{backend.__class__.__module__}."
             f"{backend.__class__.__name__}"
         ).lower()
 
-        allowed_markers = (
+        allowed = (
             "winvault",
             "windows",
             "keychain",
@@ -89,14 +104,14 @@ class GmailClient:
             "kwallet",
         )
 
-        if not any(marker in backend_name for marker in allowed_markers):
+        if not any(item in backend_name for item in allowed):
             raise GmailConnectionError(
-                "A secure operating-system credential vault is unavailable. "
-                "Configure Windows Credential Manager support for Python "
-                "keyring. OAuth tokens will not be stored in plaintext."
+                "Unsupported or insecure keyring backend: "
+                f"{backend.__class__.__name__}. "
+                "Configure Windows Credential Manager support."
             )
 
-    def _read_stored_credentials(self) -> Credentials | None:
+    def _read_stored_credentials(self):
         self._ensure_secure_keyring()
 
         stored = keyring.get_password(
@@ -108,20 +123,17 @@ class GmailClient:
             return None
 
         try:
-            info = json.loads(stored)
-            credentials = Credentials.from_authorized_user_info(
-                info,
+            return Credentials.from_authorized_user_info(
+                json.loads(stored),
                 scopes=SCOPES,
             )
         except Exception as error:
             raise GmailConnectionError(
-                "The saved Gmail authorization data is invalid. "
-                "Disconnect Gmail and connect the account again."
+                f"Could not load saved OAuth credentials: "
+                f"{type(error).__name__}: {error}"
             ) from error
 
-        return credentials
-
-    def _store_credentials(self, credentials: Credentials) -> None:
+    def _store_credentials(self, credentials):
         self._ensure_secure_keyring()
 
         keyring.set_password(
@@ -130,7 +142,7 @@ class GmailClient:
             credentials.to_json(),
         )
 
-    def _delete_stored_credentials(self) -> None:
+    def _delete_stored_credentials(self):
         self._ensure_secure_keyring()
 
         try:
@@ -141,96 +153,265 @@ class GmailClient:
         except keyring.errors.PasswordDeleteError:
             pass
 
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # CANCELLATION
+    # -----------------------------------------------------
+
+    def cancel_connect(self):
+        self._oauth_cancel_event.set()
+
+    # -----------------------------------------------------
     # OAUTH CONNECTION
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
 
     def connect(self) -> str:
-        """Authorize Gmail and return the verified account email."""
-
         if not self.credentials_path.is_file():
             raise GmailConnectionError(
-                "Google OAuth client file was not found.\n\n"
-                f"Expected location:\n{self.credentials_path}\n\n"
-                "Save the downloaded Desktop OAuth JSON as credentials.json."
+                "OAuth credentials file not found.\n"
+                f"Expected: {self.credentials_path}"
             )
 
         self._ensure_secure_keyring()
 
+        if self._oauth_server is not None:
+            raise GmailConnectionError(
+                "An OAuth authorization attempt is already running."
+            )
+
+        self._oauth_cancel_event.clear()
+
+        server = None
+
         try:
+            from wsgiref.simple_server import (
+                make_server,
+                WSGIRequestHandler,
+            )
+
             flow = InstalledAppFlow.from_client_secrets_file(
                 str(self.credentials_path),
                 scopes=SCOPES,
             )
 
-            credentials = flow.run_local_server(
-                host="localhost",
-                port=0,
-                open_browser=True,
-                authorization_prompt_message=(
-                    "Authorize University Outreach Agent: {url}"
-                ),
-                success_message=(
-                    "Gmail authorization completed. You may close this tab "
-                    "and return to University Outreach Agent."
-                ),
+            callback_result = []
+
+            class SilentHandler(WSGIRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+            def oauth_callback(environ, start_response):
+                query_string = environ.get("QUERY_STRING", "")
+                query = parse_qs(query_string)
+
+                returned_state = query.get("state", [""])[0]
+                expected_state = flow.oauth2session._state
+
+                if (
+                    not returned_state
+                    or not expected_state
+                    or not hmac.compare_digest(
+                        returned_state,
+                        expected_state,
+                    )
+                ):
+                    body = b"Invalid OAuth state. Return to the application."
+
+                    start_response(
+                        "400 Bad Request",
+                        [
+                            ("Content-Type", "text/plain"),
+                            ("Content-Length", str(len(body))),
+                        ],
+                    )
+                    return [body]
+
+                if query.get("error"):
+                    error = query.get("error_description", query["error"])[0]
+                    callback_result.append(
+                        {"error": error}
+                    )
+                else:
+                    callback_result.append({
+                        "url": f"{flow.redirect_uri}?{query_string}"
+                    })
+
+                body = (
+                    b"<html><body style='font-family:Arial;"
+                    b"text-align:center;padding:40px'>"
+                    b"<h2>Authorization response received.</h2>"
+                    b"<p>Return to University Outreach Agent.</p>"
+                    b"</body></html>"
+                )
+
+                start_response(
+                    "200 OK",
+                    [
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Content-Length", str(len(body))),
+                    ],
+                )
+
+                return [body]
+
+            server = make_server(
+                "localhost",
+                0,
+                oauth_callback,
+                handler_class=SilentHandler,
+            )
+
+            self._oauth_server = server
+            server.timeout = OAUTH_POLL_INTERVAL
+
+            flow.redirect_uri = (
+                f"http://localhost:{server.server_port}/"
+            )
+
+            authorization_url, _ = flow.authorization_url(
                 access_type="offline",
                 prompt="consent",
             )
 
+            print("\n[GMAIL] Opening Google authorization page.")
+
+            browser_opened = webbrowser.open(
+                authorization_url,
+                new=1,
+                autoraise=True,
+            )
+
+            if not browser_opened:
+                raise GmailConnectionError(
+                    "Python could not open the default browser. "
+                    "Check your Windows default browser configuration."
+                )
+
+            deadline = time.monotonic() + OAUTH_TIMEOUT_SECONDS
+
+            while not callback_result:
+                if self._oauth_cancel_event.is_set():
+                    raise GmailConnectionError(
+                        "Authorization cancelled by user."
+                    )
+
+                if time.monotonic() >= deadline:
+                    raise GmailConnectionError(
+                        "Google authorization timed out."
+                    )
+
+                server.handle_request()
+
+            if self._oauth_cancel_event.is_set():
+                raise GmailConnectionError(
+                    "Authorization cancelled by user."
+                )
+
+            if callback_result[0].get("error"):
+                raise GmailConnectionError(
+                    "Google rejected authorization: "
+                    + callback_result[0]["error"]
+                )
+
+            print("[GMAIL] OAuth callback received.")
+            print("[GMAIL] Exchanging authorization code.")
+
+            # Allow HTTP exclusively for the local OAuth callback exchange.
+            # The callback is generated by our own localhost server.
+            previous_transport_setting = os.environ.get(
+                "OAUTHLIB_INSECURE_TRANSPORT"
+            )
+
+            os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+
+            try:
+                flow.fetch_token(
+                    authorization_response=callback_result[0]["url"]
+                )
+            finally:
+                if previous_transport_setting is None:
+                    os.environ.pop(
+                        "OAUTHLIB_INSECURE_TRANSPORT",
+                        None,
+                    )
+                else:
+                    os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = (
+                        previous_transport_setting
+                    )
+
+            credentials = flow.credentials
+
+            if self._oauth_cancel_event.is_set():
+                raise GmailConnectionError(
+                    "Authorization cancelled by user."
+                )
+
             self._credentials = credentials
             self._gmail_service = None
 
-            email = self._fetch_profile_email()
-            self._store_credentials(credentials)
+            print("[GMAIL] Verifying Gmail API access.")
 
+            email = self._fetch_profile_email()
+
+            if self._oauth_cancel_event.is_set():
+                raise GmailConnectionError(
+                    "Authorization cancelled by user."
+                )
+
+            print(f"[GMAIL] Gmail API verification succeeded: {email}")
+
+            self._store_credentials(credentials)
             self._connected_email = email
+
             return email
 
         except GmailConnectionError:
             raise
-        except (
-            OSError,
-            ValueError,
-            GoogleAuthError,
-            HttpError,
-        ) as error:
-            raise GmailConnectionError(
-                self._format_google_error(error)
-            ) from error
+
         except Exception as error:
             raise GmailConnectionError(
-                f"Gmail authorization failed: {error}"
+                f"{type(error).__name__}: {error}"
             ) from error
 
-    def _load_credentials(self, refresh: bool = True) -> Credentials:
-        if self._credentials is not None:
-            credentials = self._credentials
-        else:
-            credentials = self._read_stored_credentials()
+        finally:
+            if server is not None:
+                try:
+                    server.server_close()
+                finally:
+                    self._oauth_server = None
 
-            if credentials is None:
-                raise GmailConnectionError(
-                    "No Gmail account is connected. Connect Gmail first."
-                )
+    # -----------------------------------------------------
+    # CREDENTIALS AND API
+    # -----------------------------------------------------
 
-        if credentials.expired and credentials.refresh_token and refresh:
+    def _load_credentials(self):
+        credentials = (
+            self._credentials
+            if self._credentials is not None
+            else self._read_stored_credentials()
+        )
+
+        if credentials is None:
+            raise GmailConnectionError(
+                "No saved Gmail authorization was found."
+            )
+
+        if credentials.expired and credentials.refresh_token:
             try:
+                print("[GMAIL] Refreshing expired OAuth access token.")
+
                 credentials.refresh(Request())
+
                 self._store_credentials(credentials)
 
-            except RefreshError as error:
-                self._clear_local_session()
-                self._delete_stored_credentials()
-
+            except Exception as error:
                 raise GmailConnectionError(
-                    "Gmail authorization has expired or been revoked. "
-                    "Connect the account again."
+                    f"OAuth token refresh failed: "
+                    f"{type(error).__name__}: {error}"
                 ) from error
 
         if not credentials.valid:
             raise GmailConnectionError(
-                "Gmail authorization is not valid. Connect the account again."
+                "OAuth credentials are not valid. Reconnect Gmail."
             )
 
         self._credentials = credentials
@@ -242,28 +423,29 @@ class GmailClient:
 
         credentials = self._load_credentials()
 
-        try:
-            self._gmail_service = build(
-                "gmail",
-                "v1",
-                credentials=credentials,
-                cache_discovery=False,
-            )
-        except Exception as error:
-            raise GmailConnectionError(
-                f"Could not initialize the Gmail API client: {error}"
-            ) from error
+        self._gmail_service = build(
+            "gmail",
+            "v1",
+            credentials=credentials,
+            cache_discovery=False,
+        )
 
         return self._gmail_service
 
     def _fetch_profile_email(self) -> str:
+        print("[GMAIL] Testing Gmail drafts API access.")
+
         try:
             self._get_service().users().drafts().list(
                 userId="me",
                 maxResults=1,
             ).execute()
 
+            print("[GMAIL] Drafts API request succeeded.")
+
             credentials = self._load_credentials()
+
+            print("[GMAIL] Checking Google account identity.")
 
             identity = build(
                 "oauth2",
@@ -276,32 +458,38 @@ class GmailClient:
                 identity.get("email", "")
             ).strip().lower()
 
-            if not email or identity.get("verified_email") is False:
+            if not email:
                 raise GmailConnectionError(
-                    "Google did not return a verified account email address."
+                    "Google returned an empty account email."
+                )
+
+            if identity.get("verified_email") is False:
+                raise GmailConnectionError(
+                    "Google returned an unverified account email."
                 )
 
             return email
 
         except GmailConnectionError:
             raise
-        except HttpError as error:
+
+        except Exception as error:
             raise GmailConnectionError(
-                self._format_google_error(error)
+                f"Gmail API verification failed: "
+                f"{type(error).__name__}: {error}"
             ) from error
 
     def get_connection_status(self) -> dict[str, Any]:
-        """Verify saved credentials against Gmail."""
-
         try:
             credentials = self._read_stored_credentials()
 
             if credentials is None:
                 self._clear_local_session()
+
                 return {
                     "connected": False,
                     "email": None,
-                    "message": "Not connected",
+                    "message": "No saved Gmail authorization was found.",
                 }
 
             self._credentials = credentials
@@ -313,61 +501,60 @@ class GmailClient:
             return {
                 "connected": True,
                 "email": email,
-                "message": "Connected",
+                "message": "Gmail API verification succeeded.",
             }
 
-        except GmailConnectionError as error:
+        except Exception as error:
             self._clear_local_session()
+
+            message = (
+                f"{type(error).__name__}: {error}"
+            )
+
+            print("\n[GMAIL STATUS CHECK FAILED]")
+            print(message)
+
             return {
                 "connected": False,
                 "email": None,
-                "message": str(error),
+                "message": message,
             }
 
-    def get_profile(self) -> dict[str, Any]:
-        try:
-            credentials = self._load_credentials()
+    def get_profile(self):
+        credentials = self._load_credentials()
 
-            return build(
-                "oauth2",
-                "v2",
-                credentials=credentials,
-                cache_discovery=False,
-            ).userinfo().get().execute()
+        return build(
+            "oauth2",
+            "v2",
+            credentials=credentials,
+            cache_discovery=False,
+        ).userinfo().get().execute()
 
-        except GmailConnectionError:
-            raise
-        except HttpError as error:
-            raise GmailConnectionError(
-                self._format_google_error(error)
-            ) from error
-
-    def disconnect(self) -> None:
-        """Remove saved OAuth credentials from the OS credential vault."""
+    def disconnect(self):
         self._delete_stored_credentials()
         self._clear_local_session()
 
-    def _clear_local_session(self) -> None:
+    def _clear_local_session(self):
         self._credentials = None
         self._gmail_service = None
         self._connected_email = None
 
-    # ---------------------------------------------------------
-    # GMAIL DRAFT OPERATIONS
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # DRAFT HELPERS
+    # -----------------------------------------------------
 
     @staticmethod
-    def _decode_header_value(value: str | None) -> str:
+    def _decode_header_value(value):
         if not value:
             return ""
 
         try:
             return str(make_header(decode_header(value)))
-        except (ValueError, TypeError):
+        except Exception:
             return value
 
     @staticmethod
-    def _decode_body_data(data: str | None) -> str:
+    def _decode_body_data(data):
         if not data:
             return ""
 
@@ -375,28 +562,22 @@ class GmailClient:
             decoded = base64.urlsafe_b64decode(
                 data + "=" * (-len(data) % 4)
             )
+
             return decoded.decode("utf-8", errors="replace")
-        except (ValueError, TypeError):
+
+        except Exception:
             return ""
 
     @classmethod
-    def _extract_message_body(
-        cls,
-        payload: dict[str, Any],
-    ) -> tuple[str, str]:
-        """
-        Return (plain_text, html_text) from a Gmail message payload.
-
-        Multipart messages are traversed recursively.
-        """
+    def _extract_message_body(cls, payload):
         plain_parts = []
         html_parts = []
 
         mime_type = payload.get("mimeType", "")
-        body_data = payload.get("body", {}).get("data")
+        data = payload.get("body", {}).get("data")
 
-        if body_data:
-            decoded = cls._decode_body_data(body_data)
+        if data:
+            decoded = cls._decode_body_data(data)
 
             if mime_type == "text/plain":
                 plain_parts.append(decoded)
@@ -418,12 +599,7 @@ class GmailClient:
         )
 
     @classmethod
-    def _format_draft(
-        cls,
-        draft: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Convert a Gmail API draft response into application data."""
-
+    def _format_draft(cls, draft):
         message = draft.get("message", {})
         payload = message.get("payload", {})
 
@@ -431,10 +607,10 @@ class GmailClient:
 
         for header in payload.get("headers", []):
             name = header.get("name", "").lower()
-            value = cls._decode_header_value(header.get("value", ""))
 
-            if name:
-                headers[name] = value
+            headers[name] = cls._decode_header_value(
+                header.get("value", "")
+            )
 
         plain_body, html_body = cls._extract_message_body(payload)
 
@@ -448,7 +624,7 @@ class GmailClient:
                     tz=timezone.utc,
                 ).isoformat()
             except (ValueError, TypeError, OSError):
-                created_at = None
+                pass
 
         return {
             "id": draft.get("id"),
@@ -465,17 +641,11 @@ class GmailClient:
             "html_body": html_body,
         }
 
-    def list_drafts(
-        self,
-        max_results: int = 100,
-        query: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """
-        Retrieve Gmail drafts and their message contents.
+    # -----------------------------------------------------
+    # LIST DRAFTS
+    # -----------------------------------------------------
 
-        Gmail is the source of truth. This method does not use local
-        SQLite records to determine which drafts exist.
-        """
+    def list_drafts(self, max_results=100, query=None):
         if not 1 <= max_results <= 500:
             raise ValueError("max_results must be between 1 and 500.")
 
@@ -485,33 +655,31 @@ class GmailClient:
 
         try:
             while len(drafts) < max_results:
-                remaining = max_results - len(drafts)
-
-                request_args = {
+                args = {
                     "userId": "me",
-                    "maxResults": min(remaining, 500),
+                    "maxResults": min(max_results - len(drafts), 500),
                 }
 
                 if query and query.strip():
-                    request_args["q"] = query.strip()
+                    args["q"] = query.strip()
 
                 if page_token:
-                    request_args["pageToken"] = page_token
+                    args["pageToken"] = page_token
 
                 response = (
                     service.users()
                     .drafts()
-                    .list(**request_args)
+                    .list(**args)
                     .execute()
                 )
 
-                for draft_item in response.get("drafts", []):
-                    draft_id = draft_item.get("id")
+                for item in response.get("drafts", []):
+                    draft_id = item.get("id")
 
                     if not draft_id:
                         continue
 
-                    full_draft = (
+                    full = (
                         service.users()
                         .drafts()
                         .get(
@@ -522,7 +690,7 @@ class GmailClient:
                         .execute()
                     )
 
-                    drafts.append(self._format_draft(full_draft))
+                    drafts.append(self._format_draft(full))
 
                     if len(drafts) >= max_results:
                         break
@@ -534,17 +702,50 @@ class GmailClient:
 
             return drafts
 
-        except GmailConnectionError:
-            raise
-        except HttpError as error:
+        except Exception as error:
             raise GmailConnectionError(
-                self._format_google_error(error)
+                f"Could not retrieve Gmail drafts: "
+                f"{type(error).__name__}: {error}"
             ) from error
 
-    def get_draft(self, draft_id: str) -> dict[str, Any]:
-        """Retrieve one complete Gmail draft by its Gmail draft ID."""
 
-        if not draft_id or not draft_id.strip():
+    def count_drafts(self) -> int:
+        """Return the exact number of drafts stored in Gmail."""
+        service = self._get_service()
+        total = 0
+        page_token = None
+
+        try:
+            while True:
+                arguments = {
+                    "userId": "me",
+                    "maxResults": 500,
+                }
+
+                if page_token:
+                    arguments["pageToken"] = page_token
+
+                response = (
+                    service.users()
+                    .drafts()
+                    .list(**arguments)
+                    .execute()
+                )
+
+                total += len(response.get("drafts", []))
+                page_token = response.get("nextPageToken")
+
+                if not page_token:
+                    return total
+
+        except Exception as error:
+            raise GmailConnectionError(
+                f"Could not count Gmail drafts: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+    def get_draft(self, draft_id):
+        if not draft_id:
             raise ValueError("A Gmail draft ID is required.")
 
         try:
@@ -554,7 +755,7 @@ class GmailClient:
                 .drafts()
                 .get(
                     userId="me",
-                    id=draft_id.strip(),
+                    id=draft_id,
                     format="full",
                 )
                 .execute()
@@ -562,24 +763,25 @@ class GmailClient:
 
             return self._format_draft(response)
 
-        except GmailConnectionError:
-            raise
-        except HttpError as error:
+        except Exception as error:
             raise GmailConnectionError(
-                self._format_google_error(error)
+                f"Could not retrieve Gmail draft: "
+                f"{type(error).__name__}: {error}"
             ) from error
+
+    # -----------------------------------------------------
+    # CREATE DRAFT
+    # -----------------------------------------------------
 
     def create_draft(
         self,
-        to: str,
-        subject: str,
-        body: str,
-        cc: str = "",
-        bcc: str = "",
-        thread_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Create a Gmail draft. This method never sends an email."""
-
+        to,
+        subject,
+        body,
+        cc="",
+        bcc="",
+        thread_id=None,
+    ):
         if not to or not to.strip():
             raise ValueError("A recipient email address is required.")
 
@@ -595,13 +797,13 @@ class GmailClient:
         message["Subject"] = subject or ""
         message.set_content(body or "")
 
-        encoded_message = base64.urlsafe_b64encode(
+        raw = base64.urlsafe_b64encode(
             message.as_bytes()
         ).decode("utf-8")
 
         request_body = {
             "message": {
-                "raw": encoded_message,
+                "raw": raw,
             }
         }
 
@@ -622,20 +824,18 @@ class GmailClient:
 
             return self.get_draft(response["id"])
 
-        except GmailConnectionError:
-            raise
-        except HttpError as error:
+        except Exception as error:
             raise GmailConnectionError(
-                self._format_google_error(error)
+                f"Could not create Gmail draft: "
+                f"{type(error).__name__}: {error}"
             ) from error
 
-    def delete_draft(self, draft_id: str) -> bool:
-        """
-        Permanently delete a draft from Gmail.
+    # -----------------------------------------------------
+    # DELETE DRAFT
+    # -----------------------------------------------------
 
-        This operation cannot be undone.
-        """
-        if not draft_id or not draft_id.strip():
+    def delete_draft(self, draft_id):
+        if not draft_id:
             raise ValueError("A Gmail draft ID is required.")
 
         try:
@@ -645,54 +845,15 @@ class GmailClient:
                 .drafts()
                 .delete(
                     userId="me",
-                    id=draft_id.strip(),
+                    id=draft_id,
                 )
                 .execute()
             )
 
             return True
 
-        except GmailConnectionError:
-            raise
-        except HttpError as error:
+        except Exception as error:
             raise GmailConnectionError(
-                self._format_google_error(error)
+                f"Could not delete Gmail draft: "
+                f"{type(error).__name__}: {error}"
             ) from error
-
-    # ---------------------------------------------------------
-    # ERROR HANDLING
-    # ---------------------------------------------------------
-
-    @staticmethod
-    def _format_google_error(error: Exception) -> str:
-        if isinstance(error, HttpError):
-            status = getattr(error.resp, "status", "unknown")
-
-            try:
-                payload = json.loads(error.content.decode("utf-8"))
-                message = payload.get("error", {}).get("message")
-            except Exception:
-                message = None
-
-            if status == 403:
-                return (
-                    "Google denied Gmail API access. Check that Gmail API "
-                    "is enabled and the OAuth account has permission. "
-                    + (message or "")
-                ).strip()
-
-            if status == 401:
-                return (
-                    "Google rejected the authorization. Reconnect Gmail. "
-                    + (message or "")
-                ).strip()
-
-            if status == 404:
-                return (
-                    "The requested Gmail draft was not found. It may have "
-                    "already been deleted."
-                )
-
-            return f"Gmail API error (HTTP {status}): {message or error}"
-
-        return str(error)

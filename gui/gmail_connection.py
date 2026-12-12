@@ -1,13 +1,10 @@
 
-from services.gmail_client import GmailClient, GmailConnectionError
+import traceback
+from datetime import datetime
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPointF
-from PySide6.QtGui import (
-    QPainter,
-    QColor,
-    QPolygonF,
-    QPainterPath,
-)
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QByteArray
+from PySide6.QtGui import QPainter
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -19,96 +16,34 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
+from services.gmail_client import GmailClient
 
-# =========================================================
-# GMAIL LOGO
-# =========================================================
 
 class GmailLogo(QWidget):
-    """Draw a recognizable multicolour Gmail envelope."""
+    """Vector Gmail envelope artwork."""
+
+    SVG = b"""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+      <rect width="256" height="256" rx="60" fill="#f4f2ed"/>
+      <path fill="#4285f4" d="M41.636 203.039h31.818v-77.273L28 91.676v97.727c0 7.545 6.114 13.636 13.636 13.636"/>
+      <path fill="#34a853" d="M182.545 203.039h31.819c7.545 0 13.636-6.114 13.636-13.636V91.675l-45.455 34.091"/>
+      <path fill="#fbbc04" d="M182.545 66.675v59.091L228 91.676V73.492c0-16.863-19.25-26.477-32.727-16.363"/>
+      <path fill="#ea4335" d="M73.455 125.766v-59.09L128 107.583l54.545-40.909v59.091L128 166.675"/>
+      <path fill="#c5221f" d="M28 73.493v18.182l45.454 34.091v-59.09L60.727 57.13C47.227 47.016 28 56.63 28 73.493"/>
+    </svg>
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(58, 58)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.renderer = QSvgRenderer(QByteArray(self.SVG))
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        # White rounded background.
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#FFFFFF"))
-        painter.drawRoundedRect(2, 2, 54, 54, 12, 12)
-
-        # Envelope geometry.
-        left = 11
-        right = 47
-        top = 15
-        bottom = 43
-
-        # White envelope body.
-        body = QPainterPath()
-        body.addRoundedRect(11, 15, 36, 28, 2, 2)
-
-        painter.setBrush(QColor("#FFFFFF"))
-        painter.drawPath(body)
-
-        # Green left edge.
-        painter.setBrush(QColor("#34A853"))
-        painter.drawPolygon(QPolygonF([
-            QPointF(left, 19),
-            QPointF(16, 19),
-            QPointF(16, bottom),
-            QPointF(left, bottom),
-        ]))
-
-        # Yellow bottom edge.
-        painter.setBrush(QColor("#FBBC04"))
-        painter.drawPolygon(QPolygonF([
-            QPointF(16, 38),
-            QPointF(42, 38),
-            QPointF(42, bottom),
-            QPointF(16, bottom),
-        ]))
-
-        # Blue right edge.
-        painter.setBrush(QColor("#4285F4"))
-        painter.drawPolygon(QPolygonF([
-            QPointF(42, 19),
-            QPointF(right, 19),
-            QPointF(right, bottom),
-            QPointF(42, bottom),
-        ]))
-
-        # Red Gmail M-shaped flap.
-        painter.setBrush(QColor("#EA4335"))
-        painter.drawPolygon(QPolygonF([
-            QPointF(left, 19),
-            QPointF(left + 5, 15),
-            QPointF(29, 27),
-            QPointF(42, 15),
-            QPointF(right, 19),
-            QPointF(29, 34),
-        ]))
-
-        # White inner envelope folds.
-        painter.setBrush(QColor("#FFFFFF"))
-        painter.drawPolygon(QPolygonF([
-            QPointF(16, 25),
-            QPointF(29, 35),
-            QPointF(42, 25),
-            QPointF(42, 30),
-            QPointF(29, 40),
-            QPointF(16, 30),
-        ]))
-
+        self.renderer.render(painter)
         painter.end()
 
-
-# =========================================================
-# GMAIL WORKER
-# =========================================================
 
 class GmailConnectionWorker(QThread):
     completed = Signal(str, object)
@@ -121,6 +56,8 @@ class GmailConnectionWorker(QThread):
 
     def run(self):
         try:
+            print(f"\n[GMAIL WORKER] Operation: {self.operation}")
+
             if self.operation == "connect":
                 email = self.client.connect()
                 self.completed.emit(
@@ -130,11 +67,17 @@ class GmailConnectionWorker(QThread):
 
             elif self.operation == "status":
                 result = self.client.get_connection_status()
-                self.completed.emit(self.operation, result)
+                self.completed.emit(
+                    self.operation,
+                    result,
+                )
 
             elif self.operation == "disconnect":
                 self.client.disconnect()
-                self.completed.emit(self.operation, {})
+                self.completed.emit(
+                    self.operation,
+                    {},
+                )
 
             else:
                 raise ValueError(
@@ -142,12 +85,19 @@ class GmailConnectionWorker(QThread):
                 )
 
         except Exception as error:
-            self.failed.emit(str(error))
+            details = (
+                f"Operation: {self.operation}\n"
+                f"Exception: {type(error).__name__}\n"
+                f"Message: {error}\n\n"
+                f"{traceback.format_exc()}"
+            )
 
+            print("\n========== GMAIL ERROR ==========")
+            print(details)
+            print("=================================\n")
 
-# =========================================================
-# GMAIL CONNECTION PAGE
-# =========================================================
+            self.failed.emit(details)
+
 
 class GmailConnectionPage(QWidget):
     status_changed = Signal(bool, str)
@@ -161,8 +111,10 @@ class GmailConnectionPage(QWidget):
 
         self.connected = False
         self.account_email = ""
+        self.last_verified_time = None
 
         self._build_ui()
+
         QTimer.singleShot(0, self.refresh)
 
     # -----------------------------------------------------
@@ -174,12 +126,7 @@ class GmailConnectionPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(15)
 
-        # -------------------------------------------------
-        # ACCOUNT PANEL
-        # -------------------------------------------------
-
         self.account_card = self._create_card("AccountCard")
-
         account_layout = QVBoxLayout(self.account_card)
         account_layout.setContentsMargins(25, 23, 25, 23)
         account_layout.setSpacing(17)
@@ -192,9 +139,7 @@ class GmailConnectionPage(QWidget):
         account_info = QVBoxLayout()
         account_info.setSpacing(6)
 
-        self.account_title = QLabel(
-            "Connect your Google account"
-        )
+        self.account_title = QLabel("Connect your Google account")
         self.account_title.setStyleSheet("""
             color: #F2F7FF;
             font-size: 21px;
@@ -215,11 +160,7 @@ class GmailConnectionPage(QWidget):
         account_info.addWidget(self.account_title)
         account_info.addWidget(self.account_email_label)
 
-        top_row.addWidget(
-            self.gmail_logo,
-            0,
-            Qt.AlignmentFlag.AlignVCenter,
-        )
+        top_row.addWidget(self.gmail_logo)
         top_row.addLayout(account_info, 1)
 
         self.status_badge = QLabel("DISCONNECTED")
@@ -250,46 +191,45 @@ class GmailConnectionPage(QWidget):
         account_layout.addWidget(self.description)
         account_layout.addWidget(self._create_separator())
 
-        # Actions.
         action_row = QHBoxLayout()
         action_row.setSpacing(11)
 
         self.connect_button = QPushButton("CONNECT GMAIL")
         self.connect_button.setObjectName("PrimaryButton")
         self.connect_button.setMinimumHeight(46)
-        self.connect_button.setMinimumWidth(185)
         self.connect_button.clicked.connect(self.connect_gmail)
 
         self.disconnect_button = QPushButton("DISCONNECT ACCOUNT")
         self.disconnect_button.setMinimumHeight(46)
-        self.disconnect_button.clicked.connect(
-            self.disconnect_gmail
-        )
+        self.disconnect_button.clicked.connect(self.disconnect_gmail)
 
-        self.refresh_button = QPushButton("REFRESH STATUS")
+        self.refresh_button = QPushButton("REFRESH CONNECTION")
         self.refresh_button.setMinimumHeight(46)
         self.refresh_button.clicked.connect(self.refresh)
+
+        self.cancel_button = QPushButton("CANCEL AUTHORIZATION")
+        self.cancel_button.setMinimumHeight(46)
+        self.cancel_button.setVisible(False)
+        self.cancel_button.clicked.connect(
+            self.cancel_gmail_authorization
+        )
 
         for button in (
             self.connect_button,
             self.disconnect_button,
             self.refresh_button,
+            self.cancel_button,
         ):
-            button.setCursor(
-                Qt.CursorShape.PointingHandCursor
-            )
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
 
         action_row.addWidget(self.connect_button)
         action_row.addWidget(self.disconnect_button)
         action_row.addWidget(self.refresh_button)
+        action_row.addWidget(self.cancel_button)
         action_row.addStretch()
 
         account_layout.addLayout(action_row)
         root.addWidget(self.account_card)
-
-        # -------------------------------------------------
-        # CONNECTION OVERVIEW
-        # -------------------------------------------------
 
         root.addWidget(
             self._section_heading("CONNECTION OVERVIEW")
@@ -301,34 +241,25 @@ class GmailConnectionPage(QWidget):
 
         self.authentication_card, self.authentication_value = (
             self._create_status_card(
-                "AUTHENTICATION",
+                "GOOGLE AUTHENTICATION",
                 "Not authenticated",
-                "Google OAuth authorization status",
+                "OAuth authorization state",
                 "#60A5FA",
             )
         )
 
-        self.sync_card, self.sync_value = (
+        self.api_card, self.api_value = (
             self._create_status_card(
-                "CREDENTIAL STATUS",
-                "Unavailable",
-                "Availability of stored Google credentials",
+                "GMAIL API ACCESS",
+                "Not verified",
+                "Actual Gmail API request result",
                 "#63D7A7",
             )
         )
 
-        status_grid.addWidget(
-            self.authentication_card, 0, 0
-        )
-        status_grid.addWidget(
-            self.sync_card, 0, 1
-        )
-
+        status_grid.addWidget(self.authentication_card, 0, 0)
+        status_grid.addWidget(self.api_card, 0, 1)
         root.addLayout(status_grid)
-
-        # -------------------------------------------------
-        # CONNECTION DETAILS
-        # -------------------------------------------------
 
         details_card = self._create_card()
 
@@ -341,39 +272,26 @@ class GmailConnectionPage(QWidget):
         )
 
         details_grid = QGridLayout()
-        details_grid.setContentsMargins(0, 0, 0, 0)
         details_grid.setHorizontalSpacing(35)
         details_grid.setVerticalSpacing(20)
-
         details_grid.setColumnStretch(0, 1)
         details_grid.setColumnStretch(1, 1)
 
         self.detail_account = self._detail_item(
-            details_grid, 0, 0,
-            "GOOGLE ACCOUNT", "Not connected"
+            details_grid, 0, 0, "GOOGLE ACCOUNT", "Not connected"
         )
-
         self.detail_status = self._detail_item(
-            details_grid, 0, 1,
-            "CONNECTION STATUS", "Disconnected"
+            details_grid, 0, 1, "CONNECTION STATUS", "Disconnected"
         )
-
         self.detail_api = self._detail_item(
-            details_grid, 1, 0,
-            "GMAIL API STATUS", "Not tested"
+            details_grid, 1, 0, "GMAIL API VERIFICATION", "Not verified"
         )
-
-        self.detail_sync = self._detail_item(
-            details_grid, 1, 1,
-            "LAST SUCCESSFUL SYNC", "Never"
+        self.detail_verified = self._detail_item(
+            details_grid, 1, 1, "LAST VERIFIED CHECK", "Never"
         )
 
         details_layout.addLayout(details_grid)
         root.addWidget(details_card)
-
-        # -------------------------------------------------
-        # DIAGNOSTICS
-        # -------------------------------------------------
 
         diagnostics_card = self._create_card()
 
@@ -385,15 +303,7 @@ class GmailConnectionPage(QWidget):
             self._section_heading("CONNECTION DIAGNOSTICS")
         )
 
-        diagnostics_row = QHBoxLayout()
-        diagnostics_row.setSpacing(15)
-
-        diagnostic_info = QVBoxLayout()
-        diagnostic_info.setSpacing(5)
-
-        diagnostic_title = QLabel(
-            "Verify your Gmail connection"
-        )
+        diagnostic_title = QLabel("Latest connection check")
         diagnostic_title.setStyleSheet("""
             color: #EAF2FF;
             font-size: 14px;
@@ -402,35 +312,33 @@ class GmailConnectionPage(QWidget):
         """)
 
         self.diagnostic_label = QLabel(
-            "Check whether your Google account is authorized."
+            "Connection status has not yet been checked."
         )
         self.diagnostic_label.setWordWrap(True)
+        self.diagnostic_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         self.diagnostic_label.setStyleSheet("""
             color: #91A8C3;
             font-size: 11px;
             background: transparent;
         """)
 
-        diagnostic_info.addWidget(diagnostic_title)
-        diagnostic_info.addWidget(self.diagnostic_label)
+        diagnostics_layout.addWidget(diagnostic_title)
+        diagnostics_layout.addWidget(self.diagnostic_label)
 
-        self.test_button = QPushButton("CHECK CONNECTION")
-        self.test_button.setMinimumHeight(42)
-        self.test_button.setMinimumWidth(175)
-        self.test_button.clicked.connect(self.test_connection)
-
-        diagnostics_row.addLayout(diagnostic_info, 1)
-        diagnostics_row.addWidget(self.test_button)
-
-        diagnostics_layout.addLayout(diagnostics_row)
         root.addWidget(diagnostics_card)
-
         root.addStretch(1)
 
         self._apply_styles()
+        self._set_badge(
+            "DISCONNECTED",
+            "#FFB45B",
+            "#403426",
+        )
 
     # -----------------------------------------------------
-    # REUSABLE COMPONENTS
+    # COMPONENTS
     # -----------------------------------------------------
 
     def _create_card(self, object_name="ConnectionCard"):
@@ -463,7 +371,11 @@ class GmailConnectionPage(QWidget):
         return label
 
     def _create_status_card(
-        self, title, value, description, accent
+        self,
+        title,
+        value,
+        description,
+        accent,
     ):
         card = self._create_card("StatusCard")
 
@@ -510,16 +422,8 @@ class GmailConnectionPage(QWidget):
         return card, value_label
 
     def _detail_item(self, grid, row, column, title, value):
-        """Create transparent text-only details without nested cards."""
-
         container = QWidget()
         container.setObjectName("DetailItem")
-        container.setAttribute(
-            Qt.WidgetAttribute.WA_TranslucentBackground
-        )
-        container.setStyleSheet(
-            "QWidget#DetailItem { background: transparent; border: none; }"
-        )
 
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -536,10 +440,10 @@ class GmailConnectionPage(QWidget):
         """)
 
         value_label = QLabel(value)
+        value_label.setWordWrap(True)
         value_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        value_label.setWordWrap(True)
         value_label.setStyleSheet("""
             color: #EAF2FF;
             font-size: 12px;
@@ -552,12 +456,7 @@ class GmailConnectionPage(QWidget):
         layout.addWidget(value_label)
 
         grid.addWidget(container, row, column)
-
         return value_label
-
-    # -----------------------------------------------------
-    # STYLES
-    # -----------------------------------------------------
 
     def _apply_styles(self):
         self.setStyleSheet("""
@@ -567,12 +466,7 @@ class GmailConnectionPage(QWidget):
                 border-radius: 14px;
             }
 
-            QFrame#ConnectionCard {
-                background-color: #14243A;
-                border: 1px solid #29415D;
-                border-radius: 12px;
-            }
-
+            QFrame#ConnectionCard,
             QFrame#StatusCard {
                 background-color: #14243A;
                 border: 1px solid #29415D;
@@ -617,7 +511,7 @@ class GmailConnectionPage(QWidget):
         """)
 
     # -----------------------------------------------------
-    # STATUS BADGE
+    # DISPLAY HELPERS
     # -----------------------------------------------------
 
     def _set_badge(self, text, color, background):
@@ -634,6 +528,15 @@ class GmailConnectionPage(QWidget):
             }}
         """)
 
+    def _set_verified_time(self):
+        self.last_verified_time = datetime.now().astimezone()
+
+        self.detail_verified.setText(
+            self.last_verified_time.strftime(
+                "%d %b %Y, %I:%M:%S %p"
+            )
+        )
+
     # -----------------------------------------------------
     # ACTIONS
     # -----------------------------------------------------
@@ -647,8 +550,22 @@ class GmailConnectionPage(QWidget):
     def disconnect_gmail(self):
         self._start_worker("disconnect")
 
-    def test_connection(self):
-        self._start_worker("status")
+    def cancel_gmail_authorization(self):
+        if self.worker is None or not self.worker.isRunning():
+            return
+
+        if self.worker.operation != "connect":
+            return
+
+        self.cancel_button.setEnabled(False)
+
+        self.account_title.setText("Cancelling authorization...")
+        self.diagnostic_label.setText(
+            "Cancellation requested. Waiting for the OAuth worker "
+            "to close its local callback server."
+        )
+
+        self.client.cancel_connect()
 
     # -----------------------------------------------------
     # WORKER MANAGEMENT
@@ -656,6 +573,13 @@ class GmailConnectionPage(QWidget):
 
     def _start_worker(self, operation):
         if self.worker is not None and self.worker.isRunning():
+            return
+
+        if operation == "connect" and self.connected:
+            self.diagnostic_label.setText(
+                "This Google account is already connected. "
+                "Use Refresh Connection to verify it."
+            )
             return
 
         self._set_busy(True, operation)
@@ -669,9 +593,11 @@ class GmailConnectionPage(QWidget):
         self.worker.completed.connect(
             self._on_worker_completed
         )
+
         self.worker.failed.connect(
             self._on_worker_failed
         )
+
         self.worker.finished.connect(
             self._on_worker_finished
         )
@@ -679,75 +605,105 @@ class GmailConnectionPage(QWidget):
         self.worker.start()
 
     def _set_busy(self, busy, operation=None):
-        self.connect_button.setEnabled(not busy)
+        self.connect_button.setEnabled(
+            not busy and not self.connected
+        )
+
         self.disconnect_button.setEnabled(
             not busy and self.connected
         )
+
         self.refresh_button.setEnabled(not busy)
-        self.test_button.setEnabled(not busy)
+
+        connecting = busy and operation == "connect"
+
+        self.cancel_button.setVisible(connecting)
+        self.cancel_button.setEnabled(connecting)
 
         if busy:
             messages = {
-                "status": "Checking Google authorization...",
+                "status": "Checking Google authorization and Gmail API...",
                 "connect": "Waiting for Google authorization...",
-                "disconnect": "Disconnecting account...",
+                "disconnect": "Removing saved Gmail authorization...",
             }
 
-            self.account_title.setText(
-                messages.get(operation, "Working...")
-            )
-
-            self.diagnostic_label.setText(
-                messages.get(operation, "Working...")
-            )
+            message = messages.get(operation, "Working...")
+            self.account_title.setText(message)
+            self.diagnostic_label.setText(message)
 
     # -----------------------------------------------------
     # WORKER RESULTS
     # -----------------------------------------------------
 
     def _on_worker_completed(self, operation, result):
-        if operation == "connect":
-            email = result["email"]
-
-            self.database.update_gmail_sync(email)
-            self._show_connected(email)
-            self.status_changed.emit(True, email)
-
-        elif operation == "status":
-            if result.get("connected"):
-                email = result.get("email", "")
+        try:
+            if operation == "connect":
+                email = result["email"]
 
                 self.database.update_gmail_sync(email)
+
                 self._show_connected(email)
                 self.status_changed.emit(True, email)
 
-            else:
+            elif operation == "status":
+                if result.get("connected"):
+                    email = result.get("email", "")
+
+                    self.database.update_gmail_sync(email)
+
+                    self._show_connected(email)
+                    self.status_changed.emit(True, email)
+
+                else:
+                    self.database.update_gmail_sync(None)
+
+                    message = result.get(
+                        "message",
+                        "Gmail connection could not be verified.",
+                    )
+
+                    self._show_disconnected(message)
+                    self.status_changed.emit(False, "")
+
+                self.diagnostic_label.setText(
+                    result.get(
+                        "message",
+                        "Connection status check completed.",
+                    )
+                )
+
+            elif operation == "disconnect":
                 self.database.update_gmail_sync(None)
 
                 self._show_disconnected(
-                    result.get("message", "Not connected")
+                    "Saved Gmail authorization was removed "
+                    "from this application."
                 )
 
                 self.status_changed.emit(False, "")
 
-            self.diagnostic_label.setText(
-                result.get(
-                    "message",
-                    "Connection status checked.",
-                )
+        except Exception as error:
+            details = (
+                f"GUI/database update failed: "
+                f"{type(error).__name__}: {error}"
             )
 
-        elif operation == "disconnect":
-            self.database.update_gmail_sync(None)
+            print("\n========== GMAIL GUI ERROR ==========")
+            traceback.print_exc()
+            print("=====================================\n")
 
-            self._show_disconnected(
-                "Gmail authorization removed."
-            )
-
-            self.status_changed.emit(False, "")
+            self.diagnostic_label.setText(details)
 
     def _on_worker_failed(self, message):
+        if "Authorization cancelled by user" in message:
+            self._show_disconnected(
+                "Authorization cancelled. You can try connecting again."
+            )
+            self.status_changed.emit(False, "")
+            return
+
         self.connected = False
+        self.account_email = ""
 
         self._set_badge(
             "CONNECTION FAILED",
@@ -756,24 +712,27 @@ class GmailConnectionPage(QWidget):
         )
 
         self.account_title.setText("Connection failed")
+        self.account_email_label.setText(message)
+
         self.authentication_value.setText("Failed")
-        self.sync_value.setText("Unavailable")
+        self.api_value.setText("Not verified")
 
         self.detail_status.setText("Connection failed")
         self.detail_api.setText("Not verified")
 
         self.diagnostic_label.setText(message)
-        self.account_email_label.setText(
-            "Google authorization could not be completed."
-        )
+
+        self.connect_button.setEnabled(True)
+        self.disconnect_button.setEnabled(False)
 
         self.status_changed.emit(False, "")
 
     def _on_worker_finished(self):
-        self.connect_button.setEnabled(True)
-        self.refresh_button.setEnabled(True)
-        self.test_button.setEnabled(True)
+        self.cancel_button.hide()
+        self.cancel_button.setEnabled(True)
 
+        self.refresh_button.setEnabled(True)
+        self.connect_button.setEnabled(not self.connected)
         self.disconnect_button.setEnabled(self.connected)
 
         if self.worker is not None:
@@ -781,7 +740,7 @@ class GmailConnectionPage(QWidget):
             self.worker = None
 
     # -----------------------------------------------------
-    # CONNECTED STATE
+    # CONNECTED / DISCONNECTED
     # -----------------------------------------------------
 
     def _show_connected(self, email):
@@ -794,34 +753,31 @@ class GmailConnectionPage(QWidget):
             "#183D36",
         )
 
-        self.account_title.setText(
-            "Google account connected"
-        )
-
+        self.account_title.setText("Google account connected")
         self.account_email_label.setText(email)
 
         self.authentication_value.setText("Authenticated")
-        self.sync_value.setText("Available")
+        self.api_value.setText("Verified")
 
         self.detail_account.setText(email)
         self.detail_status.setText("Connected")
-        self.detail_api.setText("Not independently tested")
+        self.detail_api.setText("Gmail API request successful")
+
+        self._set_verified_time()
 
         self.description.setText(
-            "Your Google account is authorized for Gmail draft "
-            "management. The application does not automatically "
-            "send messages."
+            "Google authorization is active and a real Gmail API "
+            "request succeeded. The application creates drafts "
+            "without automatically sending messages."
         )
 
         self.diagnostic_label.setText(
-            "Google account authorization is active."
+            "Google account identity and Gmail API access "
+            "were successfully verified."
         )
 
+        self.connect_button.setEnabled(False)
         self.disconnect_button.setEnabled(True)
-
-    # -----------------------------------------------------
-    # DISCONNECTED STATE
-    # -----------------------------------------------------
 
     def _show_disconnected(self, message):
         self.connected = False
@@ -833,20 +789,18 @@ class GmailConnectionPage(QWidget):
             "#403426",
         )
 
-        self.account_title.setText(
-            "Connect your Google account"
-        )
+        self.account_title.setText("Connect your Google account")
 
         self.account_email_label.setText(
-            "No Gmail account is currently connected."
+            "No verified Gmail connection is currently available."
         )
 
         self.authentication_value.setText("Not authenticated")
-        self.sync_value.setText("Unavailable")
+        self.api_value.setText("Not verified")
 
         self.detail_account.setText("Not connected")
         self.detail_status.setText("Disconnected")
-        self.detail_api.setText("Not tested")
+        self.detail_api.setText("Not verified")
 
         self.description.setText(
             "Connect your Google account to create and manage Gmail "
@@ -858,4 +812,5 @@ class GmailConnectionPage(QWidget):
             message or "Connect a Google account."
         )
 
+        self.connect_button.setEnabled(True)
         self.disconnect_button.setEnabled(False)

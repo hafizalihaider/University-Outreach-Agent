@@ -26,6 +26,7 @@ class GmailWorker(QThread):
         get_draft
         create_draft
         delete_draft
+        count_drafts
 
     Signals:
         operation_succeeded(operation, result)
@@ -35,12 +36,13 @@ class GmailWorker(QThread):
     operation_succeeded = Signal(str, object)
     operation_failed = Signal(str, str)
 
-    SUPPORTED_OPERATIONS = {
+    SUPPORTED_OPERATIONS = (
         "list_drafts",
         "get_draft",
         "create_draft",
         "delete_draft",
-    }
+        "count_drafts",
+    )
 
     def __init__(
         self,
@@ -76,6 +78,9 @@ class GmailWorker(QThread):
             elif self.operation == "delete_draft":
                 result = self._delete_draft(client)
 
+            elif self.operation == "count_drafts":
+                result = self._count_drafts(client)
+
             else:
                 raise ValueError(
                     f"Unsupported Gmail operation: {self.operation}"
@@ -92,7 +97,10 @@ class GmailWorker(QThread):
                 str(error),
             )
 
-    def _list_drafts(self, client: GmailClient) -> list[dict[str, Any]]:
+    def _list_drafts(
+        self,
+        client: GmailClient,
+    ) -> list[dict[str, Any]]:
         allowed_arguments = {"max_results", "query"}
 
         self._validate_arguments(allowed_arguments)
@@ -102,7 +110,10 @@ class GmailWorker(QThread):
             query=self.arguments.get("query"),
         )
 
-    def _get_draft(self, client: GmailClient) -> dict[str, Any]:
+    def _get_draft(
+        self,
+        client: GmailClient,
+    ) -> dict[str, Any]:
         self._validate_arguments({"draft_id"})
 
         draft_id = self.arguments.get("draft_id")
@@ -112,7 +123,10 @@ class GmailWorker(QThread):
 
         return client.get_draft(draft_id)
 
-    def _create_draft(self, client: GmailClient) -> dict[str, Any]:
+    def _create_draft(
+        self,
+        client: GmailClient,
+    ) -> dict[str, Any]:
         allowed_arguments = {
             "to",
             "subject",
@@ -142,7 +156,10 @@ class GmailWorker(QThread):
             thread_id=self.arguments.get("thread_id"),
         )
 
-    def _delete_draft(self, client: GmailClient) -> bool:
+    def _delete_draft(
+        self,
+        client: GmailClient,
+    ) -> bool:
         self._validate_arguments({"draft_id"})
 
         draft_id = self.arguments.get("draft_id")
@@ -151,6 +168,16 @@ class GmailWorker(QThread):
             raise ValueError("A Gmail draft ID is required.")
 
         return client.delete_draft(draft_id)
+
+    def _count_drafts(
+        self,
+        client: GmailClient,
+    ) -> int:
+        """Return the exact Gmail draft count."""
+
+        self._validate_arguments(set())
+
+        return client.count_drafts()
 
     def _validate_arguments(self, allowed: set[str]) -> None:
         """Reject unexpected arguments rather than silently ignoring them."""

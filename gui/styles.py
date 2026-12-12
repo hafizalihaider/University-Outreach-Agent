@@ -11,6 +11,12 @@ QWidget {
     font-size: 14px;
 }
 
+/* QLabel must not inherit the opaque QWidget background. */
+QLabel {
+    background-color: transparent;
+    border: none;
+}
+
 QMainWindow {
     background-color: #0B1220;
 }
@@ -150,7 +156,6 @@ QLabel#GmailStatusDescription {
 
 /* =========================================================
    SHARED BUTTON SYSTEM
-   Default QPushButton = secondary action.
    ========================================================= */
 
 QPushButton {
@@ -187,8 +192,6 @@ QPushButton:disabled {
     color: #60738A;
 }
 
-/* Primary action: save, generate, import, export confirmation. */
-
 QPushButton#PrimaryButton {
     background-color: #147FC0;
     color: #FFFFFF;
@@ -211,8 +214,6 @@ QPushButton#PrimaryButton:disabled {
     color: #8199AE;
 }
 
-/* Secondary action: refresh, cancel, manage, ordinary controls. */
-
 QPushButton#SecondaryButton {
     background-color: #192A40;
     color: #DCE8F7;
@@ -223,8 +224,6 @@ QPushButton#SecondaryButton:hover {
     background-color: #243D5B;
     border-color: #3A5D80;
 }
-
-/* Destructive action: delete, remove, discard. */
 
 QPushButton#DangerButton {
     background-color: #40202C;
@@ -248,8 +247,6 @@ QPushButton#DangerButton:disabled {
     border-color: #49313D;
     color: #80616C;
 }
-
-/* Compact icon-only action buttons. */
 
 QPushButton#IconButton {
     background-color: #17283D;
@@ -519,6 +516,11 @@ QScrollBar::add-line:horizontal,
 QScrollBar::sub-line:horizontal {
     width: 0;
     border: none;
+}
+
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: transparent;
 }
 
 /* =========================================================
