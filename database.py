@@ -1,3 +1,4 @@
+
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
@@ -97,13 +98,22 @@ class Database:
                 )
             """)
 
+            # Backward-compatible university migrations.
             self._ensure_column(
                 connection, "universities", "archived_at", "TEXT"
             )
-            self._ensure_column(connection, "universities", "website", "TEXT")
-            self._ensure_column(connection, "universities", "host_courses", "TEXT")
             self._ensure_column(
-                connection, "universities", "uet_remaining_courses", "TEXT"
+                connection, "universities", "website", "TEXT"
+            )
+            self._ensure_column(
+                connection, "universities", "host_courses", "TEXT"
+            )
+            self._ensure_column(
+                connection, "universities",
+                "uet_remaining_courses", "TEXT"
+            )
+            self._ensure_column(
+                connection, "universities", "tuition_fees", "TEXT"
             )
 
             connection.execute("""
@@ -186,13 +196,17 @@ class Database:
 
             # Backward-compatible campaign migrations.
             self._ensure_column(
-                connection, "outreach_campaigns",
-                "template_id", "INTEGER REFERENCES email_templates(id) "
+                connection,
+                "outreach_campaigns",
+                "template_id",
+                "INTEGER REFERENCES email_templates(id) "
                 "ON DELETE SET NULL"
             )
             self._ensure_column(
-                connection, "outreach_campaigns",
-                "template_name_snapshot", "TEXT"
+                connection,
+                "outreach_campaigns",
+                "template_name_snapshot",
+                "TEXT"
             )
 
             connection.execute("""
@@ -300,8 +314,15 @@ class Database:
     # ---------------------------------------------------------
 
     def add_university(
-        self, name, country, email, current_status="Not Contacted",
-        website="", host_courses="", uet_remaining_courses=""
+        self,
+        name,
+        country,
+        email,
+        current_status="Not Contacted",
+        website="",
+        host_courses="",
+        uet_remaining_courses="",
+        tuition_fees=""
     ):
         name = (name or "").strip()
         country = (country or "").strip()
@@ -309,6 +330,7 @@ class Database:
         website = (website or "").strip()
         host_courses = (host_courses or "").strip()
         uet_remaining_courses = (uet_remaining_courses or "").strip()
+        tuition_fees = (tuition_fees or "").strip()
 
         if not name or not country or not email:
             raise ValueError(
@@ -317,6 +339,7 @@ class Database:
 
         if "@" not in email or "." not in email.split("@")[-1]:
             raise ValueError("Enter a valid email address.")
+
         if current_status not in STATUSES:
             raise ValueError(f"Invalid university status: {current_status}")
 
@@ -325,14 +348,30 @@ class Database:
         with self.connect() as connection:
             cursor = connection.execute("""
                 INSERT INTO universities (
-                    university_name, country, email, current_status,
-                    added_at, updated_at, archived_at, website,
-                    host_courses, uet_remaining_courses
+                    university_name,
+                    country,
+                    email,
+                    current_status,
+                    added_at,
+                    updated_at,
+                    archived_at,
+                    website,
+                    host_courses,
+                    uet_remaining_courses,
+                    tuition_fees
                 )
-                VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
             """, (
-                name, country, email, current_status, timestamp, timestamp,
-                website, host_courses, uet_remaining_courses
+                name,
+                country,
+                email,
+                current_status,
+                timestamp,
+                timestamp,
+                website,
+                host_courses,
+                uet_remaining_courses,
+                tuition_fees
             ))
 
             university_id = cursor.lastrowid
@@ -382,7 +421,7 @@ class Database:
             return dict(row) if row else None
 
     def search_universities(self, search_text):
-        pattern = f"%{search_text.strip()}%"
+        pattern = f"%{(search_text or '').strip()}%"
 
         with self.connect() as connection:
             rows = connection.execute("""
@@ -394,15 +433,34 @@ class Database:
                     OR country LIKE ?
                     OR email LIKE ?
                     OR website LIKE ?
+                    OR host_courses LIKE ?
+                    OR uet_remaining_courses LIKE ?
+                    OR tuition_fees LIKE ?
                   )
                 ORDER BY university_name COLLATE NOCASE
-            """, (pattern, pattern, pattern, pattern)).fetchall()
+            """, (
+                pattern,
+                pattern,
+                pattern,
+                pattern,
+                pattern,
+                pattern,
+                pattern
+            )).fetchall()
 
             return [dict(row) for row in rows]
 
     def update_university(
-        self, university_id, name, country, email, website="",
-        current_status=None, host_courses="", uet_remaining_courses=""
+        self,
+        university_id,
+        name,
+        country,
+        email,
+        website="",
+        current_status=None,
+        host_courses="",
+        uet_remaining_courses="",
+        tuition_fees=""
     ):
         name = (name or "").strip()
         country = (country or "").strip()
@@ -410,13 +468,16 @@ class Database:
         website = (website or "").strip()
         host_courses = (host_courses or "").strip()
         uet_remaining_courses = (uet_remaining_courses or "").strip()
+        tuition_fees = (tuition_fees or "").strip()
 
         if not name or not country or not email:
             raise ValueError(
                 "University name, country, and email are required."
             )
+
         if "@" not in email or "." not in email.split("@")[-1]:
             raise ValueError("Enter a valid email address.")
+
         if current_status is not None and current_status not in STATUSES:
             raise ValueError(f"Invalid university status: {current_status}")
 
@@ -426,29 +487,55 @@ class Database:
                 FROM universities
                 WHERE id = ? AND archived_at IS NULL
             """, (university_id,)).fetchone()
+
             if university is None:
                 raise ValueError("Active university does not exist.")
 
             connection.execute("""
                 UPDATE universities
-                SET university_name = ?, country = ?, email = ?,
-                    website = ?, current_status = COALESCE(?, current_status),
-                    host_courses = ?, uet_remaining_courses = ?, updated_at = ?
+                SET university_name = ?,
+                    country = ?,
+                    email = ?,
+                    website = ?,
+                    current_status = COALESCE(?, current_status),
+                    host_courses = ?,
+                    uet_remaining_courses = ?,
+                    tuition_fees = ?,
+                    updated_at = ?
                 WHERE id = ? AND archived_at IS NULL
             """, (
-                name, country, email, website, current_status, host_courses,
-                uet_remaining_courses, local_timestamp(), university_id
+                name,
+                country,
+                email,
+                website,
+                current_status,
+                host_courses,
+                uet_remaining_courses,
+                tuition_fees,
+                local_timestamp(),
+                university_id
             ))
 
-            if current_status is not None and university["current_status"] != current_status:
+            if (
+                current_status is not None
+                and university["current_status"] != current_status
+            ):
                 self._record_event(
-                    connection, university_id, "Status Changed",
-                    university["current_status"], current_status,
-                    f"{name}: {university['current_status']} -> {current_status}"
+                    connection,
+                    university_id,
+                    "Status Changed",
+                    university["current_status"],
+                    current_status,
+                    (
+                        f"{name}: {university['current_status']} "
+                        f"-> {current_status}"
+                    )
                 )
 
             self._record_event(
-                connection, university_id, "University Updated",
+                connection,
+                university_id,
+                "University Updated",
                 description=f"Updated university details for {name}."
             )
 
@@ -460,45 +547,81 @@ class Database:
         Campaigns and reusable email templates are retained.
         """
         ids = list(dict.fromkeys(int(value) for value in university_ids))
+
         if not ids:
             return []
 
         placeholders = ",".join("?" for _ in ids)
+
         with self.connect() as connection:
             rows = connection.execute(
-                f"SELECT id, university_name FROM universities WHERE id IN ({placeholders}) ORDER BY id",
+                f"""
+                SELECT id, university_name
+                FROM universities
+                WHERE id IN ({placeholders})
+                ORDER BY id
+                """,
                 ids
             ).fetchall()
+
             deleted = [dict(row) for row in rows]
+
             if not deleted:
                 return []
 
             existing_ids = [row["id"] for row in deleted]
-            child_placeholders = ",".join("?" for _ in existing_ids)
+            child_placeholders = ",".join(
+                "?" for _ in existing_ids
+            )
+
             draft_rows = connection.execute(
-                f"SELECT id FROM generated_email_drafts WHERE university_id IN ({child_placeholders})",
+                f"""
+                SELECT id
+                FROM generated_email_drafts
+                WHERE university_id IN ({child_placeholders})
+                """,
                 existing_ids
             ).fetchall()
+
             draft_ids = [row["id"] for row in draft_rows]
+
             if draft_ids:
-                draft_placeholders = ",".join("?" for _ in draft_ids)
+                draft_placeholders = ",".join(
+                    "?" for _ in draft_ids
+                )
+
                 connection.execute(
-                    f"DELETE FROM gmail_draft_sync WHERE local_draft_id IN ({draft_placeholders})",
+                    f"""
+                    DELETE FROM gmail_draft_sync
+                    WHERE local_draft_id IN ({draft_placeholders})
+                    """,
                     draft_ids
                 )
+
                 connection.execute(
-                    f"DELETE FROM generated_email_drafts WHERE id IN ({draft_placeholders})",
+                    f"""
+                    DELETE FROM generated_email_drafts
+                    WHERE id IN ({draft_placeholders})
+                    """,
                     draft_ids
                 )
 
             connection.execute(
-                f"DELETE FROM activity_history WHERE university_id IN ({child_placeholders})",
+                f"""
+                DELETE FROM activity_history
+                WHERE university_id IN ({child_placeholders})
+                """,
                 existing_ids
             )
+
             connection.execute(
-                f"DELETE FROM universities WHERE id IN ({child_placeholders})",
+                f"""
+                DELETE FROM universities
+                WHERE id IN ({child_placeholders})
+                """,
                 existing_ids
             )
+
             return deleted
 
     # ---------------------------------------------------------
@@ -532,7 +655,11 @@ class Database:
                     UPDATE universities
                     SET archived_at = ?, updated_at = ?
                     WHERE id = ? AND archived_at IS NULL
-                """, (timestamp, timestamp, university["id"]))
+                """, (
+                    timestamp,
+                    timestamp,
+                    university["id"]
+                ))
 
                 self._record_event(
                     connection,
@@ -552,12 +679,15 @@ class Database:
     def archive_all_universities(self):
         with self.connect() as connection:
             ids = connection.execute("""
-                SELECT id FROM universities
+                SELECT id
+                FROM universities
                 WHERE archived_at IS NULL
                 ORDER BY id
             """).fetchall()
 
-        return self.archive_universities([row["id"] for row in ids])
+        return self.archive_universities(
+            [row["id"] for row in ids]
+        )
 
     def restore_university(self, university_id):
         with self.connect() as connection:
@@ -574,7 +704,10 @@ class Database:
                 UPDATE universities
                 SET archived_at = NULL, updated_at = ?
                 WHERE id = ?
-            """, (local_timestamp(), university_id))
+            """, (
+                local_timestamp(),
+                university_id
+            ))
 
             self._record_event(
                 connection,
@@ -617,7 +750,11 @@ class Database:
                 UPDATE universities
                 SET current_status = ?, updated_at = ?
                 WHERE id = ?
-            """, (new_status, timestamp, university_id))
+            """, (
+                new_status,
+                timestamp,
+                university_id
+            ))
 
             self._record_event(
                 connection,
@@ -649,8 +786,12 @@ class Database:
     ):
         connection.execute("""
             INSERT INTO activity_history (
-                university_id, event_type, previous_status,
-                new_status, description, event_timestamp,
+                university_id,
+                event_type,
+                previous_status,
+                new_status,
+                description,
+                event_timestamp,
                 gmail_message_id
             )
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -673,7 +814,9 @@ class Database:
     ):
         with self.connect() as connection:
             exists = connection.execute("""
-                SELECT id FROM universities WHERE id = ?
+                SELECT id
+                FROM universities
+                WHERE id = ?
             """, (university_id,)).fetchone()
 
             if exists is None:
@@ -687,7 +830,9 @@ class Database:
                       AND event_type = ?
                       AND gmail_message_id = ?
                 """, (
-                    university_id, event_type, gmail_message_id
+                    university_id,
+                    event_type,
+                    gmail_message_id
                 )).fetchone()
 
                 if duplicate:
@@ -734,7 +879,11 @@ class Database:
     # ---------------------------------------------------------
 
     def save_email_template(
-        self, template_name, subject, body, template_id=None
+        self,
+        template_name,
+        subject,
+        body,
+        template_id=None
     ):
         template_name = template_name.strip()
         subject = subject.strip()
@@ -751,24 +900,36 @@ class Database:
             if template_id is None:
                 cursor = connection.execute("""
                     INSERT INTO email_templates (
-                        template_name, subject, body,
-                        created_at, updated_at
+                        template_name,
+                        subject,
+                        body,
+                        created_at,
+                        updated_at
                     )
                     VALUES (?, ?, ?, ?, ?)
                 """, (
-                    template_name, subject, body,
-                    timestamp, timestamp
+                    template_name,
+                    subject,
+                    body,
+                    timestamp,
+                    timestamp
                 ))
 
                 return cursor.lastrowid
 
             result = connection.execute("""
                 UPDATE email_templates
-                SET template_name = ?, subject = ?, body = ?,
+                SET template_name = ?,
+                    subject = ?,
+                    body = ?,
                     updated_at = ?
                 WHERE id = ?
             """, (
-                template_name, subject, body, timestamp, template_id
+                template_name,
+                subject,
+                body,
+                timestamp,
+                template_id
             ))
 
             if result.rowcount == 0:
@@ -819,8 +980,10 @@ class Database:
 
             if deleted:
                 connection.execute(
-                    f"DELETE FROM email_templates "
-                    f"WHERE id IN ({placeholders})",
+                    f"""
+                    DELETE FROM email_templates
+                    WHERE id IN ({placeholders})
+                    """,
                     ids
                 )
 
@@ -860,25 +1023,38 @@ class Database:
                 """, (template_id,)).fetchone()
 
                 if template is None:
-                    raise ValueError("Selected email template does not exist.")
+                    raise ValueError(
+                        "Selected email template does not exist."
+                    )
 
                 master_subject = template["subject"]
                 master_body = template["body"]
                 template_name_snapshot = template["template_name"]
 
-            if not isinstance(master_subject, str) or not master_subject.strip():
+            if (
+                not isinstance(master_subject, str)
+                or not master_subject.strip()
+            ):
                 raise ValueError("Master email subject is required.")
 
-            if not isinstance(master_body, str) or not master_body.strip():
+            if (
+                not isinstance(master_body, str)
+                or not master_body.strip()
+            ):
                 raise ValueError("Master email body is required.")
 
             timestamp = local_timestamp()
 
             cursor = connection.execute("""
                 INSERT INTO outreach_campaigns (
-                    campaign_name, master_subject, master_body,
-                    status, created_at, updated_at,
-                    template_id, template_name_snapshot
+                    campaign_name,
+                    master_subject,
+                    master_body,
+                    status,
+                    created_at,
+                    updated_at,
+                    template_id,
+                    template_name_snapshot
                 )
                 VALUES (?, ?, ?, 'Draft', ?, ?, ?, ?)
             """, (
@@ -949,8 +1125,10 @@ class Database:
 
             connection.execute("""
                 UPDATE outreach_campaigns
-                SET campaign_name = ?, master_subject = ?,
-                    master_body = ?, updated_at = ?
+                SET campaign_name = ?,
+                    master_subject = ?,
+                    master_body = ?,
+                    updated_at = ?
                 WHERE id = ?
             """, (
                 campaign_name,
@@ -969,7 +1147,11 @@ class Database:
                 UPDATE outreach_campaigns
                 SET status = ?, updated_at = ?
                 WHERE id = ?
-            """, (new_status, local_timestamp(), campaign_id))
+            """, (
+                new_status,
+                local_timestamp(),
+                campaign_id
+            ))
 
             if result.rowcount == 0:
                 raise ValueError("Campaign does not exist.")
@@ -998,8 +1180,13 @@ class Database:
                 "Recipient, subject, and body are required."
             )
 
-        if "@" not in recipient_email or "." not in recipient_email.split("@")[-1]:
-            raise ValueError(f"Invalid recipient email: {recipient_email}")
+        if (
+            "@" not in recipient_email
+            or "." not in recipient_email.split("@")[-1]
+        ):
+            raise ValueError(
+                f"Invalid recipient email: {recipient_email}"
+            )
 
         return {
             "university_id": university_id,
@@ -1026,6 +1213,7 @@ class Database:
             [draft],
             generation_method=generation_method
         )
+
         return created[0]
 
     def create_generated_email_drafts(
@@ -1044,7 +1232,10 @@ class Database:
         if not drafts:
             raise ValueError("No email drafts were provided.")
 
-        if not isinstance(generation_method, str) or not generation_method.strip():
+        if (
+            not isinstance(generation_method, str)
+            or not generation_method.strip()
+        ):
             raise ValueError("Generation method is required.")
 
         validated_drafts = [
@@ -1079,11 +1270,21 @@ class Database:
 
                 cursor = connection.execute("""
                     INSERT INTO generated_email_drafts (
-                        campaign_id, university_id, recipient_email,
-                        subject, body, review_status, generation_method,
-                        approved_at, created_at, updated_at
+                        campaign_id,
+                        university_id,
+                        recipient_email,
+                        subject,
+                        body,
+                        review_status,
+                        generation_method,
+                        approved_at,
+                        created_at,
+                        updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, 'Pending Review', ?, NULL, ?, ?)
+                    VALUES (
+                        ?, ?, ?, ?, ?, 'Pending Review',
+                        ?, NULL, ?, ?
+                    )
                 """, (
                     campaign_id,
                     draft["university_id"],
@@ -1100,11 +1301,18 @@ class Database:
 
                 connection.execute("""
                     INSERT INTO gmail_draft_sync (
-                        local_draft_id, gmail_draft_id, sync_status,
-                        created_at, updated_at
+                        local_draft_id,
+                        gmail_draft_id,
+                        sync_status,
+                        created_at,
+                        updated_at
                     )
                     VALUES (?, NULL, 'Local Only', ?, ?)
-                """, (draft_id, timestamp, timestamp))
+                """, (
+                    draft_id,
+                    timestamp,
+                    timestamp
+                ))
 
                 self._record_event(
                     connection,
@@ -1136,7 +1344,9 @@ class Database:
             review_status is not None
             and review_status not in DRAFT_REVIEW_STATUSES
         ):
-            raise ValueError(f"Invalid review status: {review_status}")
+            raise ValueError(
+                f"Invalid review status: {review_status}"
+            )
 
         conditions = []
         parameters = []
@@ -1161,12 +1371,16 @@ class Database:
         with self.connect() as connection:
             rows = connection.execute(
                 f"""
-                SELECT d.*, u.university_name, u.country,
-                       s.gmail_draft_id, s.sync_status,
+                SELECT d.*,
+                       u.university_name,
+                       u.country,
+                       s.gmail_draft_id,
+                       s.sync_status,
                        s.last_synced_at,
                        s.error_message AS gmail_error
                 FROM generated_email_drafts AS d
-                JOIN universities AS u ON u.id = d.university_id
+                JOIN universities AS u
+                    ON u.id = d.university_id
                 LEFT JOIN gmail_draft_sync AS s
                     ON s.local_draft_id = d.id
                 {where_clause}
@@ -1180,12 +1394,16 @@ class Database:
     def get_generated_email_draft(self, draft_id):
         with self.connect() as connection:
             row = connection.execute("""
-                SELECT d.*, u.university_name, u.country,
-                       s.gmail_draft_id, s.sync_status,
+                SELECT d.*,
+                       u.university_name,
+                       u.country,
+                       s.gmail_draft_id,
+                       s.sync_status,
                        s.last_synced_at,
                        s.error_message AS gmail_error
                 FROM generated_email_drafts AS d
-                JOIN universities AS u ON u.id = d.university_id
+                JOIN universities AS u
+                    ON u.id = d.university_id
                 LEFT JOIN gmail_draft_sync AS s
                     ON s.local_draft_id = d.id
                 WHERE d.id = ?
@@ -1209,8 +1427,13 @@ class Database:
                 "Recipient, subject, and body are required."
             )
 
-        if "@" not in recipient_email or "." not in recipient_email.split("@")[-1]:
-            raise ValueError("Enter a valid recipient email address.")
+        if (
+            "@" not in recipient_email
+            or "." not in recipient_email.split("@")[-1]
+        ):
+            raise ValueError(
+                "Enter a valid recipient email address."
+            )
 
         timestamp = local_timestamp()
 
@@ -1222,16 +1445,25 @@ class Database:
             """, (draft_id,)).fetchone()
 
             if draft is None:
-                raise ValueError("Generated email draft does not exist.")
+                raise ValueError(
+                    "Generated email draft does not exist."
+                )
 
             connection.execute("""
                 UPDATE generated_email_drafts
-                SET recipient_email = ?, subject = ?, body = ?,
+                SET recipient_email = ?,
+                    subject = ?,
+                    body = ?,
                     review_status = 'Pending Review',
-                    approved_at = NULL, updated_at = ?
+                    approved_at = NULL,
+                    updated_at = ?
                 WHERE id = ?
             """, (
-                recipient_email, subject, body, timestamp, draft_id
+                recipient_email,
+                subject,
+                body,
+                timestamp,
+                draft_id
             ))
 
             sync = connection.execute("""
@@ -1250,10 +1482,15 @@ class Database:
 
                 connection.execute("""
                     UPDATE gmail_draft_sync
-                    SET sync_status = ?, error_message = NULL,
+                    SET sync_status = ?,
+                        error_message = NULL,
                         updated_at = ?
                     WHERE local_draft_id = ?
-                """, (new_status, timestamp, draft_id))
+                """, (
+                    new_status,
+                    timestamp,
+                    draft_id
+                ))
 
             self._record_event(
                 connection,
@@ -1275,16 +1512,23 @@ class Database:
 
         with self.connect() as connection:
             draft = connection.execute("""
-                SELECT d.university_id, d.review_status,
-                       d.recipient_email, d.subject, d.body,
-                       u.university_name, u.archived_at
+                SELECT d.university_id,
+                       d.review_status,
+                       d.recipient_email,
+                       d.subject,
+                       d.body,
+                       u.university_name,
+                       u.archived_at
                 FROM generated_email_drafts AS d
-                JOIN universities AS u ON u.id = d.university_id
+                JOIN universities AS u
+                    ON u.id = d.university_id
                 WHERE d.id = ?
             """, (draft_id,)).fetchone()
 
             if draft is None:
-                raise ValueError("Generated email draft does not exist.")
+                raise ValueError(
+                    "Generated email draft does not exist."
+                )
 
             if draft["archived_at"] is not None:
                 raise ValueError(
@@ -1306,9 +1550,14 @@ class Database:
             connection.execute("""
                 UPDATE generated_email_drafts
                 SET review_status = 'Approved',
-                    approved_at = ?, updated_at = ?
+                    approved_at = ?,
+                    updated_at = ?
                 WHERE id = ?
-            """, (timestamp, timestamp, draft_id))
+            """, (
+                timestamp,
+                timestamp,
+                draft_id
+            ))
 
             self._record_event(
                 connection,
@@ -1333,7 +1582,9 @@ class Database:
             """, (draft_id,)).fetchone()
 
             if draft is None:
-                raise ValueError("Generated email draft does not exist.")
+                raise ValueError(
+                    "Generated email draft does not exist."
+                )
 
             if draft["review_status"] == "Rejected":
                 return False
@@ -1341,9 +1592,13 @@ class Database:
             connection.execute("""
                 UPDATE generated_email_drafts
                 SET review_status = 'Rejected',
-                    approved_at = NULL, updated_at = ?
+                    approved_at = NULL,
+                    updated_at = ?
                 WHERE id = ?
-            """, (timestamp, draft_id))
+            """, (
+                timestamp,
+                draft_id
+            ))
 
             self._record_event(
                 connection,
@@ -1357,7 +1612,9 @@ class Database:
     def get_campaign_draft_statistics(self, campaign_id):
         with self.connect() as connection:
             campaign = connection.execute("""
-                SELECT id FROM outreach_campaigns WHERE id = ?
+                SELECT id
+                FROM outreach_campaigns
+                WHERE id = ?
             """, (campaign_id,)).fetchone()
 
             if campaign is None:
@@ -1370,12 +1627,16 @@ class Database:
                 GROUP BY review_status
             """, (campaign_id,)).fetchall()
 
-            counts = {status: 0 for status in DRAFT_REVIEW_STATUSES}
+            counts = {
+                status: 0
+                for status in DRAFT_REVIEW_STATUSES
+            }
 
             for row in rows:
                 counts[row["review_status"]] = row["total"]
 
             counts["total"] = sum(counts.values())
+
             return counts
 
     # ---------------------------------------------------------
@@ -1399,16 +1660,21 @@ class Database:
 
         if gmail_draft_id is not None:
             gmail_draft_id = gmail_draft_id.strip()
+
             if not gmail_draft_id:
                 raise ValueError("Gmail draft ID cannot be empty.")
 
         with self.connect() as connection:
             draft = connection.execute("""
-                SELECT id FROM generated_email_drafts WHERE id = ?
+                SELECT id
+                FROM generated_email_drafts
+                WHERE id = ?
             """, (local_draft_id,)).fetchone()
 
             if draft is None:
-                raise ValueError("Local email draft does not exist.")
+                raise ValueError(
+                    "Local email draft does not exist."
+                )
 
             existing = connection.execute("""
                 SELECT gmail_draft_id
@@ -1419,7 +1685,10 @@ class Database:
             effective_gmail_id = (
                 gmail_draft_id
                 if gmail_draft_id is not None
-                else (existing["gmail_draft_id"] if existing else None)
+                else (
+                    existing["gmail_draft_id"]
+                    if existing else None
+                )
             )
 
             if sync_status == "Synced" and not effective_gmail_id:
@@ -1427,13 +1696,20 @@ class Database:
                     "A Gmail draft ID is required for synced drafts."
                 )
 
-            last_synced_at = timestamp if sync_status == "Synced" else None
+            last_synced_at = (
+                timestamp if sync_status == "Synced" else None
+            )
 
             if existing is None:
                 connection.execute("""
                     INSERT INTO gmail_draft_sync (
-                        local_draft_id, gmail_draft_id, sync_status,
-                        last_synced_at, error_message, created_at, updated_at
+                        local_draft_id,
+                        gmail_draft_id,
+                        sync_status,
+                        last_synced_at,
+                        error_message,
+                        created_at,
+                        updated_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, (
@@ -1450,7 +1726,9 @@ class Database:
                     UPDATE gmail_draft_sync
                     SET gmail_draft_id = ?,
                         sync_status = ?,
-                        last_synced_at = COALESCE(?, last_synced_at),
+                        last_synced_at = COALESCE(
+                            ?, last_synced_at
+                        ),
                         error_message = ?,
                         updated_at = ?
                     WHERE local_draft_id = ?
@@ -1478,8 +1756,12 @@ class Database:
     def get_pending_gmail_draft_syncs(self):
         with self.connect() as connection:
             rows = connection.execute("""
-                SELECT s.*, d.campaign_id, d.university_id,
-                       d.recipient_email, d.subject, d.body,
+                SELECT s.*,
+                       d.campaign_id,
+                       d.university_id,
+                       d.recipient_email,
+                       d.subject,
+                       d.body,
                        d.review_status
                 FROM gmail_draft_sync AS s
                 JOIN generated_email_drafts AS d
@@ -1511,7 +1793,10 @@ class Database:
                 GROUP BY current_status
             """).fetchall()
 
-            status_counts = {status: 0 for status in STATUSES}
+            status_counts = {
+                status: 0
+                for status in STATUSES
+            }
 
             for row in status_rows:
                 status_counts[row["current_status"]] = row["total"]
@@ -1531,14 +1816,22 @@ class Database:
     # ---------------------------------------------------------
 
     def save_gmail_identifiers(
-        self, university_id, message_id, thread_id
+        self,
+        university_id,
+        message_id,
+        thread_id
     ):
         with self.connect() as connection:
             result = connection.execute("""
                 UPDATE universities
-                SET gmail_message_id = ?, gmail_thread_id = ?
+                SET gmail_message_id = ?,
+                    gmail_thread_id = ?
                 WHERE id = ? AND archived_at IS NULL
-            """, (message_id, thread_id, university_id))
+            """, (
+                message_id,
+                thread_id,
+                university_id
+            ))
 
             if result.rowcount == 0:
                 raise ValueError("Active university does not exist.")
@@ -1547,7 +1840,9 @@ class Database:
         with self.connect() as connection:
             connection.execute("""
                 UPDATE gmail_sync
-                SET connected_email = ?, last_sync_at = ?, history_id = ?
+                SET connected_email = ?,
+                    last_sync_at = ?,
+                    history_id = ?
                 WHERE id = 1
             """, (
                 connected_email,
@@ -1558,7 +1853,9 @@ class Database:
     def get_gmail_sync(self):
         with self.connect() as connection:
             row = connection.execute("""
-                SELECT * FROM gmail_sync WHERE id = 1
+                SELECT *
+                FROM gmail_sync
+                WHERE id = 1
             """).fetchone()
 
             return dict(row) if row else None

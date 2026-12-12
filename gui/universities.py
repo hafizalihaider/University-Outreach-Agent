@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QListWidget,
     QListWidgetItem,
+    QFileDialog,
 )
 
 from database import STATUSES
@@ -62,25 +63,27 @@ ALL_STATUSES = "All Statuses"
 TABLE_ROW_HEIGHT = 48
 
 EXPORT_FIELDS = [
-    "university_name",
     "country",
-    "email",
+    "university_name",
     "website",
-    "current_status",
+    "email",
+    "tuition_fees",
     "host_courses",
     "uet_remaining_courses",
+    "current_status",
     "added_at",
     "updated_at",
 ]
 
 EXPORT_HEADERS = [
-    "University Name",
     "Country",
-    "Email Address",
+    "University Name",
     "Website",
-    "Current Status",
+    "Email Address",
+    "Tuition Fees",
     "Host University Courses",
     "UET Courses After Return",
+    "Current Status",
     "Date Added",
     "Last Updated",
 ]
@@ -392,12 +395,16 @@ class FileBrowserDialog(GlassDialog):
         self,
         mode="open",
         extension=".csv",
-        parent=None
+        parent=None,
+        allowed_extensions=None
     ):
         super().__init__(parent, 760)
 
         self.mode = mode
         self.extension = extension.lower()
+        self.allowed_extensions = tuple(
+            item.lower() for item in (allowed_extensions or (self.extension,))
+        )
         self.selected_path = None
 
         self.current_directory = Path.home()
@@ -601,7 +608,7 @@ class FileBrowserDialog(GlassDialog):
             [
                 item for item in entries
                 if item.is_file()
-                and item.suffix.casefold() == self.extension
+                and item.suffix.casefold() in self.allowed_extensions
             ],
             key=lambda item: item.name.casefold()
         )
@@ -631,8 +638,7 @@ class FileBrowserDialog(GlassDialog):
             self.file_list.addItem(item)
 
         self._show_status(
-            f"{len(directories)} folder(s), {len(files)} "
-            f"{self.extension.upper()} file(s)."
+            f"{len(directories)} folder(s), {len(files)} supported file(s)."
         )
 
     def _select_item(self, item):
@@ -670,7 +676,7 @@ class FileBrowserDialog(GlassDialog):
         else:
             target = self.current_directory / candidate
 
-        if target.suffix.casefold() != self.extension:
+        if self.mode == "save" and target.suffix.casefold() != self.extension:
             target = target.with_suffix(self.extension)
 
         try:
@@ -683,9 +689,9 @@ class FileBrowserDialog(GlassDialog):
                     )
                     return
 
-                if target.suffix.casefold() != self.extension:
+                if target.suffix.casefold() not in self.allowed_extensions:
                     self._show_status(
-                        f"Only {self.extension} files are supported here."
+                        "Choose a supported CSV, Excel (.xlsx), or PDF file."
                     )
                     return
 
@@ -797,6 +803,7 @@ class UniversityDataTransfer:
             or "Not Contacted"
         )
         normalized["website"] = str(normalized.get("website", "") or "").strip()
+        normalized["tuition_fees"] = str(normalized.get("tuition_fees", "") or "").strip()
         normalized["host_courses"] = str(normalized.get("host_courses", "") or "").strip()
         normalized["uet_remaining_courses"] = str(
             normalized.get("uet_remaining_courses", "") or ""
@@ -847,6 +854,10 @@ class UniversityDataTransfer:
                 "email": "email",
                 "website": "website",
                 "university website": "website",
+                "tuition fees": "tuition_fees",
+                "tuition fee": "tuition_fees",
+                "tuition_fees": "tuition_fees",
+                "fees": "tuition_fees",
                 "host university courses": "host_courses",
                 "host courses": "host_courses",
                 "courses offered": "host_courses",
@@ -932,7 +943,7 @@ class UniversityDataTransfer:
                 )
 
         for index, width in enumerate(
-            [34, 18, 34, 30, 22, 42, 42, 22, 22],
+            [18, 34, 30, 34, 22, 42, 42, 22, 22, 22],
             start=1
         ):
             sheet.column_dimensions[
@@ -977,6 +988,10 @@ class UniversityDataTransfer:
                 "email": "email",
                 "website": "website",
                 "university website": "website",
+                "tuition fees": "tuition_fees",
+                "tuition fee": "tuition_fees",
+                "tuition_fees": "tuition_fees",
+                "fees": "tuition_fees",
                 "host university courses": "host_courses",
                 "host courses": "host_courses",
                 "courses offered": "host_courses",
@@ -1092,13 +1107,14 @@ class UniversityDataTransfer:
             data,
             repeatRows=1,
             colWidths=[
-                30 * mm,
                 18 * mm,
-                31 * mm,
                 30 * mm,
+                27 * mm,
+                30 * mm,
+                22 * mm,
+                38 * mm,
+                38 * mm,
                 20 * mm,
-                39 * mm,
-                39 * mm,
                 20 * mm,
                 20 * mm,
             ]
@@ -1385,7 +1401,7 @@ class UniversityDialog(GlassDialog):
     def __init__(self, parent=None, university=None):
         super().__init__(parent, 650)
         self.university = university or {}
-        self.setMinimumHeight(650)
+        self.setMinimumHeight(700)
         self.add_heading(
             "EDIT UNIVERSITY" if university else "ADD UNIVERSITY",
             "Store contact details and exchange-course information in one record. "
@@ -1394,14 +1410,52 @@ class UniversityDialog(GlassDialog):
         self._build_form()
 
     def _input_style(self):
+        # Consistent rounded fields prevent native black rectangular editor
+        # backgrounds from showing through the custom dialog.
         return """
             QLineEdit, QTextEdit, QComboBox {
-                background: #0C1929; border: 1px solid #2B4563;
-                border-radius: 8px; padding: 9px 11px;
-                color: #F2F7FF; font-size: 12px;
+                background-color: #17283D;
+                border: 1px solid #304862;
+                border-radius: 9px;
+                padding: 9px 12px;
+                color: #F2F7FF;
+                font-size: 12px;
+                selection-background-color: #247FB5;
+                selection-color: #FFFFFF;
+            }
+            QLineEdit:hover, QTextEdit:hover, QComboBox:hover {
+                border: 1px solid #426584;
+                background-color: #1A2D44;
             }
             QLineEdit:focus, QTextEdit:focus, QComboBox:focus {
                 border: 1px solid #45B9F2;
+                background-color: #192D43;
+            }
+            QLineEdit::placeholder {
+                color: #8296AD;
+            }
+            QComboBox {
+                min-height: 20px;
+                padding-right: 28px;
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 26px;
+                border: none;
+                background: transparent;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #17283D;
+                color: #F2F7FF;
+                border: 1px solid #304862;
+                selection-background-color: #245477;
+                selection-color: #FFFFFF;
+                outline: none;
+                padding: 5px;
+            }
+            QTextEdit {
+                padding: 10px 12px;
             }
         """
 
@@ -1419,33 +1473,60 @@ class UniversityDialog(GlassDialog):
         self.website_input.setPlaceholderText("https://www.university.edu")
         self.email_input = QLineEdit(str(self.university.get("email", "")))
         self.email_input.setPlaceholderText("international@university.edu")
+        self.tuition_fees_input = QLineEdit(str(self.university.get("tuition_fees", "")))
+        self.tuition_fees_input.setPlaceholderText("e.g. USD 8,500 per semester; mention currency and period")
         self.status_input = QComboBox()
         self.status_input.addItems(list(STATUSES))
         current_status = str(self.university.get("current_status", "Not Contacted"))
         self.status_input.setCurrentText(current_status if current_status in STATUSES else "Not Contacted")
 
         self.host_courses_input = QTextEdit()
-        self.host_courses_input.setPlaceholderText("Course 1\nCourse 2\nCourse 3")
+        self.host_courses_input.setPlaceholderText("Courses Separated by Commas")
         self.host_courses_input.setFixedHeight(88)
         self.host_courses_input.setPlainText(str(self.university.get("host_courses", "")))
 
         self.uet_courses_input = QTextEdit()
-        self.uet_courses_input.setPlaceholderText("Course 1\nCourse 2\nCourse 3")
+        self.uet_courses_input.setPlaceholderText("Courses Separated by Commas")
         self.uet_courses_input.setFixedHeight(88)
         self.uet_courses_input.setPlainText(str(self.university.get("uet_remaining_courses", "")))
 
         for widget in (self.name_input, self.country_input, self.website_input,
-                       self.email_input, self.status_input, self.host_courses_input,
-                       self.uet_courses_input):
+                       self.email_input, self.tuition_fees_input, self.status_input,
+                       self.host_courses_input, self.uet_courses_input):
             widget.setStyleSheet(self._input_style())
+            widget.setAutoFillBackground(True)
 
-        form.addRow("University Name", self.name_input)
-        form.addRow("Country", self.country_input)
-        form.addRow("Website", self.website_input)
-        form.addRow("Email", self.email_input)
-        form.addRow("Status", self.status_input)
-        form.addRow("Host University Courses", self.host_courses_input)
-        form.addRow("UET Courses After Return", self.uet_courses_input)
+        for editor in (self.host_courses_input, self.uet_courses_input):
+            editor.setFrameShape(QFrame.Shape.NoFrame)
+            editor.viewport().setAutoFillBackground(False)
+
+        form_fields = [
+            ("University Name", self.name_input),
+            ("Country", self.country_input),
+            ("Website", self.website_input),
+            ("Email", self.email_input),
+            ("Tuition Fees", self.tuition_fees_input),
+            ("Status", self.status_input),
+            ("Host University Courses", self.host_courses_input),
+            ("UET Courses After Return", self.uet_courses_input),
+        ]
+
+        for text, widget in form_fields:
+            label = QLabel(text)
+            label.setStyleSheet("""
+                QLabel {
+                    color: #DCE7F5;
+                    background-color: transparent;
+                    border: none;
+                    padding: 0px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            """)
+            label.setAutoFillBackground(False)
+            form.addRow(label, widget)
+
+        self.panel_layout.addLayout(form)
         self.panel_layout.addLayout(form)
 
         actions = QHBoxLayout()
@@ -1489,6 +1570,7 @@ class UniversityDialog(GlassDialog):
             "country": self.country_input.text().strip(),
             "website": self.website_input.text().strip(),
             "email": self.email_input.text().strip(),
+            "tuition_fees": self.tuition_fees_input.text().strip(),
             "current_status": self.status_input.currentText(),
             "host_courses": self.host_courses_input.toPlainText().strip(),
             "uet_remaining_courses": self.uet_courses_input.toPlainText().strip(),
@@ -1519,7 +1601,7 @@ class UniversitiesPage(QWidget):
         self.current_page = 0
         self.page_size = 8
 
-        self.sort_column = 1
+        self.sort_column = 0
         self.sort_ascending = True
 
         self._build_ui()
@@ -1538,7 +1620,7 @@ class UniversitiesPage(QWidget):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText(
-            "Search universities by name, country, email, website, or course..."
+            "Search by country, university, website, email, tuition fees, or course..."
         )
         self.search_input.setMinimumHeight(39)
         self.search_input.setClearButtonEnabled(True)
@@ -1737,42 +1819,25 @@ class UniversitiesPage(QWidget):
         selection_toolbar = QHBoxLayout()
         selection_toolbar.setSpacing(8)
 
-        self.select_all_checkbox = QCheckBox("Select Page")
-        self.select_all_checkbox.setTristate(True)
-        self.select_all_checkbox.setStyleSheet("""
-            QCheckBox {
-                color: #B7C9DE;
-                font-size: 10px;
-                font-weight: 700;
-                spacing: 6px;
-                background: transparent;
-            }
-            QCheckBox::indicator {
-                width: 14px;
-                height: 14px;
-                border: 1px solid #496783;
-                border-radius: 3px;
-                background: #102137;
-            }
-            QCheckBox::indicator:checked {
-                background: #39A9E8;
-                border: 1px solid #68C9FF;
-            }
-            QCheckBox::indicator:indeterminate {
-                background: #247BAA;
-                border: 1px solid #68C9FF;
-            }
-        """)
-        self.select_all_checkbox.toggled.connect(
-            self._toggle_select_page
-        )
-
         self.selected_count_label = QLabel("0 selected")
         self.selected_count_label.setStyleSheet(
             "color: #91A8C2; font-size: 10px;"
         )
 
-        selection_toolbar.addWidget(self.select_all_checkbox)
+        self.select_all_universities_checkbox = QCheckBox("Select All Universities")
+        self.select_all_universities_checkbox.setTristate(True)
+        self.select_all_universities_checkbox.setTristate(False)
+        self.select_all_universities_checkbox.setStyleSheet("""
+            QCheckBox { color: #B7C9DE; font-size: 10px; font-weight: 700; spacing: 6px; background: transparent; }
+            QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #496783; border-radius: 3px; background: #102137; }
+            QCheckBox::indicator:checked { background: #39A9E8; border: 1px solid #68C9FF; }
+            QCheckBox::indicator:indeterminate { background: #247BAA; border: 1px solid #68C9FF; }
+        """)
+        self.select_all_universities_checkbox.toggled.connect(
+            self._toggle_select_all_universities
+        )
+
+        selection_toolbar.addWidget(self.select_all_universities_checkbox)
         selection_toolbar.addWidget(self.selected_count_label)
         selection_toolbar.addStretch()
 
@@ -1785,13 +1850,14 @@ class UniversitiesPage(QWidget):
         panel_layout.addLayout(selection_toolbar)
 
         # TABLE
-        self.table = QTableWidget(0, 10)
+        self.table = QTableWidget(0, 11)
         self.table.setHorizontalHeaderLabels([
-            "",
+            "",  # Row-selection checkbox
             "UNIVERSITY",
             "COUNTRY",
             "WEBSITE",
             "EMAIL ADDRESS",
+            "TUITION FEES",
             "HOST UNIVERSITY COURSES",
             "UET COURSES AFTER RETURN",
             "CURRENT STATUS",
@@ -1805,30 +1871,29 @@ class UniversitiesPage(QWidget):
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(True)
         header.setStretchLastSection(False)
-        header.setMinimumSectionSize(75)
+        header.setMinimumSectionSize(55)
 
+        # Keep the selection checkbox at the far left. Size data columns
+        # for their actual content instead of stretching University and
+        # squeezing every other column into the available viewport.
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(0, 37)
+        header.resizeSection(0, 38)
+        for column in range(1, 11):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
 
-        # Fixed widths keep both course columns readable and predictable.
-        # The horizontal scrollbar handles narrower application windows.
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(2, 105)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(3, 170)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(4, 175)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(5, 240)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(6, 240)
-        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(7, 125)
-        header.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(8, 125)
-        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(9, 125)
+        for column, width in {
+            1: 175,   # University
+            2: 115,   # Country
+            3: 175,   # Website
+            4: 205,   # Email
+            5: 125,   # Tuition fees
+            6: 220,   # Host courses
+            7: 220,   # UET courses
+            8: 135,   # Status
+            9: 145,   # Date added
+            10: 145,  # Last updated
+        }.items():
+            header.resizeSection(column, width)
 
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(
@@ -1858,6 +1923,7 @@ class UniversitiesPage(QWidget):
 
         header.sectionClicked.connect(self._on_header_clicked)
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.cellClicked.connect(self._on_university_row_clicked)
         self.table.itemSelectionChanged.connect(
             self._update_selection_controls
         )
@@ -1884,8 +1950,20 @@ class UniversitiesPage(QWidget):
         pagination.addWidget(self.page_info_label)
         pagination.addStretch()
 
-        self.previous_button = QPushButton("Previous")
-        self.previous_button.setMinimumHeight(28)
+        self.previous_button = QPushButton()
+        self.previous_button.setFixedSize(34, 34)
+        self.previous_button.setToolTip("Previous page")
+        self.previous_button.setStyleSheet("""
+            QPushButton {
+                background: #192B40;
+                border: 1px solid #304A67;
+                border-radius: 17px;
+                color: #DCE9F7;
+                padding: 0px;
+            }
+            QPushButton:hover:enabled { background: #245477; border-color: #45B9F2; }
+            QPushButton:disabled { background: #142235; color: #52677E; border-color: #25384D; }
+        """)
         self.previous_button.setEnabled(False)
         self.previous_button.clicked.connect(self.previous_page)
         apply_icon(
@@ -1894,18 +1972,26 @@ class UniversitiesPage(QWidget):
             "Previous page"
         )
 
-        self.page_number_label = QLabel("1")
-        self.page_number_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.page_number_label.setMinimumWidth(28)
-        self.page_number_label.setStyleSheet("""
-            color: #69CEFF;
-            background: transparent;
-            font-size: 10px;
-            font-weight: 800;
-        """)
+        self.page_slider = QWidget()
 
-        self.next_button = QPushButton("Next")
-        self.next_button.setMinimumHeight(28)
+        self.page_slider_layout = QHBoxLayout(self.page_slider)
+        self.page_slider_layout.setContentsMargins(4, 0, 4, 0)
+        self.page_slider_layout.setSpacing(5)
+
+        self.next_button = QPushButton()
+        self.next_button.setFixedSize(34, 34)
+        self.next_button.setToolTip("Next page")
+        self.next_button.setStyleSheet("""
+            QPushButton {
+                background: #192B40;
+                border: 1px solid #304A67;
+                border-radius: 17px;
+                color: #DCE9F7;
+                padding: 0px;
+            }
+            QPushButton:hover:enabled { background: #245477; border-color: #45B9F2; }
+            QPushButton:disabled { background: #142235; color: #52677E; border-color: #25384D; }
+        """)
         self.next_button.setEnabled(False)
         self.next_button.clicked.connect(self.next_page)
         apply_icon(
@@ -1915,7 +2001,7 @@ class UniversitiesPage(QWidget):
         )
 
         pagination.addWidget(self.previous_button)
-        pagination.addWidget(self.page_number_label)
+        pagination.addWidget(self.page_slider)
         pagination.addWidget(self.next_button)
 
         panel_layout.addLayout(pagination)
@@ -1994,6 +2080,38 @@ class UniversitiesPage(QWidget):
                 font-size: 9px;
                 font-weight: 800;
             }
+
+            /* CUSTOM HORIZONTAL TABLE SCROLLBAR */
+
+            QScrollBar:horizontal {
+                background-color: #101E30;
+                height: 12px;
+                margin: 3px 2px;
+                border: none;
+                border-radius: 6px;
+            }
+
+            QScrollBar::handle:horizontal {
+                background-color: #3BAEDC;
+                min-width: 45px;
+                border-radius: 5px;
+            }
+
+            QScrollBar::handle:horizontal:hover {
+                background-color: #65D5FF;
+            }
+
+            QScrollBar::add-line:horizontal,
+            QScrollBar::sub-line:horizontal {
+                background: transparent;
+                width: 0px;
+                border: none;
+            }
+
+            QScrollBar::add-page:horizontal,
+            QScrollBar::sub-page:horizontal {
+                background: transparent;
+            }
         """)
 
     # ---------------------------------------------------------
@@ -2018,28 +2136,12 @@ class UniversitiesPage(QWidget):
     # ---------------------------------------------------------
 
     def import_universities(self):
-        format_dialog = FormatSelectionDialog("import", self)
-
-        if format_dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        selected_format = format_dialog.selected_format
-
-        if selected_format not in SUPPORTED_FORMATS:
-            return
-
-        extension = SUPPORTED_FORMATS[selected_format]["extension"]
-
-        browser = FileBrowserDialog(
-            mode="open",
-            extension=extension,
-            parent=self
+        path, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            "Import University Records",
+            str(Path.home()),
+            "Supported Files (*.csv *.xlsx *.pdf);;CSV Files (*.csv);;Excel Workbooks (*.xlsx);;PDF Documents (*.pdf)"
         )
-
-        if browser.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        path = browser.selected_path
 
         if not path:
             return
@@ -2102,7 +2204,8 @@ class UniversitiesPage(QWidget):
                     current_status=status,
                     website=record.get("website", ""),
                     host_courses=record.get("host_courses", ""),
-                    uet_remaining_courses=record.get("uet_remaining_courses", "")
+                    uet_remaining_courses=record.get("uet_remaining_courses", ""),
+                    tuition_fees=record.get("tuition_fees", "")
                 )
 
                 imported_emails.add(email)
@@ -2160,21 +2263,29 @@ class UniversitiesPage(QWidget):
         if selected_format not in SUPPORTED_FORMATS:
             return
 
-        extension = SUPPORTED_FORMATS[selected_format]["extension"]
+        format_config = SUPPORTED_FORMATS[selected_format]
+        extension = format_config["extension"]
+        file_filter = {
+            "CSV File": "CSV Files (*.csv)",
+            "Excel Workbook": "Excel Workbooks (*.xlsx)",
+            "PDF Document": "PDF Documents (*.pdf)",
+        }[selected_format]
 
-        browser = FileBrowserDialog(
-            mode="save",
-            extension=extension,
-            parent=self
+        suggested_name = f"University_Records{extension}"
+        suggested_path = str(Path.home() / suggested_name)
+
+        path, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export University Records",
+            suggested_path,
+            file_filter
         )
-
-        if browser.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        path = browser.selected_path
 
         if not path:
             return
+
+        if Path(path).suffix.lower() != extension:
+            path += extension
 
         try:
             UniversityDataTransfer.export_file(
@@ -2238,15 +2349,9 @@ class UniversitiesPage(QWidget):
 
     def _render_current_page(self):
         page_count = self._get_page_count()
-
-        self.current_page = max(
-            0,
-            min(self.current_page, page_count - 1)
-        )
-
+        self.current_page = max(0, min(self.current_page, page_count - 1))
         start = self.current_page * self.page_size
         end = start + self.page_size
-
         page_records = self.filtered_universities[start:end]
 
         self.table.blockSignals(True)
@@ -2256,28 +2361,20 @@ class UniversitiesPage(QWidget):
         for university in page_records:
             row = self.table.rowCount()
             self.table.insertRow(row)
-
             university_id = university.get("id")
-
             host_courses = str(university.get("host_courses", "") or "").strip()
             uet_courses = str(university.get("uet_remaining_courses", "") or "").strip()
+            tuition_fees = str(university.get("tuition_fees", "") or "").strip()
             status = str(university.get("current_status", "Not Contacted"))
-
-            # Keep the table compact; the tooltip exposes every course line.
-            host_display = " • ".join(
-                line.strip() for line in host_courses.splitlines()
-                if line.strip()
-            ) or "—"
-            uet_display = " • ".join(
-                line.strip() for line in uet_courses.splitlines()
-                if line.strip()
-            ) or "—"
+            host_display = " • ".join(x.strip() for x in host_courses.splitlines() if x.strip()) or "—"
+            uet_display = " • ".join(x.strip() for x in uet_courses.splitlines() if x.strip()) or "—"
 
             values = [
                 str(university.get("university_name", "")),
                 str(university.get("country", "")),
                 str(university.get("website", "") or "—"),
                 str(university.get("email", "")),
+                tuition_fees or "—",
                 host_display,
                 uet_display,
                 status,
@@ -2287,85 +2384,46 @@ class UniversitiesPage(QWidget):
 
             checkbox_item = QTableWidgetItem()
             checkbox_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled
-                | Qt.ItemFlag.ItemIsUserCheckable
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
             )
             checkbox_item.setCheckState(
-                Qt.CheckState.Checked
-                if university_id in self.selected_ids
+                Qt.CheckState.Checked if university_id in self.selected_ids
                 else Qt.CheckState.Unchecked
             )
-            checkbox_item.setData(
-                Qt.ItemDataRole.UserRole,
-                university_id
-            )
-            checkbox_item.setTextAlignment(
-                Qt.AlignmentFlag.AlignCenter
-            )
-
+            checkbox_item.setData(Qt.ItemDataRole.UserRole, university_id)
+            checkbox_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(row, 0, checkbox_item)
 
-            for column, value in enumerate(values, start=1):
+            for data_index, value in enumerate(values, start=1):
                 item = QTableWidgetItem(value)
-                item.setData(
-                    Qt.ItemDataRole.UserRole,
-                    university_id
-                )
-                item.setFlags(
-                    item.flags()
-                    & ~Qt.ItemFlag.ItemIsEditable
-                )
-                item.setTextAlignment(
-                    Qt.AlignmentFlag.AlignCenter
-                )
-                if column == 5:
-                    item.setToolTip(host_courses or "No host university courses recorded.")
+                item.setData(Qt.ItemDataRole.UserRole, university_id)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setToolTip(value)
+                if data_index in (6, 7):
                     item.setForeground(QColor("#B9D0E7"))
-                elif column == 6:
-                    item.setToolTip(uet_courses or "No UET courses after return recorded.")
-                    item.setForeground(QColor("#B9D0E7"))
-                elif column == 7:
-                    item.setToolTip(value)
-                    item.setForeground(
-                        QColor(STATUS_COLORS.get(value, DEFAULT_STATUS_COLOR))
-                    )
+                    item.setToolTip(host_courses if data_index == 6 else uet_courses)
+                elif data_index == 8:
+                    item.setForeground(QColor(STATUS_COLORS.get(value, DEFAULT_STATUS_COLOR)))
                     item.setFont(self._status_font(item.font()))
-                else:
-                    item.setToolTip(value)
-                    if column in (8, 9):
-                        item.setForeground(QColor("#9FB2C9"))
-
-                self.table.setItem(row, column, item)
-
+                elif data_index in (9, 10):
+                    item.setForeground(QColor("#9FB2C9"))
+                self.table.setItem(row, data_index, item)
             self.table.setRowHeight(row, TABLE_ROW_HEIGHT)
 
         self.table.blockSignals(False)
-
         page_count = self._get_page_count()
-
         self.previous_button.setEnabled(self.current_page > 0)
-        self.next_button.setEnabled(
-            self.current_page < page_count - 1
-        )
-
-        self.page_number_label.setText(str(self.current_page + 1))
-        self.page_info_label.setText(
-            f"Page {self.current_page + 1} of {page_count}"
-        )
-
+        self.next_button.setEnabled(self.current_page < page_count - 1)
+        self._refresh_page_slider(page_count)
+        self.page_info_label.setText(f"Page {self.current_page + 1} of {page_count}")
         if self.filtered_universities:
-            first_record = start + 1
-            last_record = min(
-                end,
-                len(self.filtered_universities)
-            )
             self.visible_label.setText(
-                f"Showing {first_record}–{last_record} "
+                f"Showing {start + 1}–{min(end, len(self.filtered_universities))} "
                 f"of {len(self.filtered_universities)}"
             )
         else:
             self.visible_label.setText("Showing 0 records")
-
         self._update_selection_controls()
 
     def next_page(self):
@@ -2454,6 +2512,7 @@ class UniversitiesPage(QWidget):
             country = str(university.get("country", ""))
             email = str(university.get("email", ""))
             website = str(university.get("website", ""))
+            tuition_fees = str(university.get("tuition_fees", ""))
             host_courses = str(university.get("host_courses", ""))
             uet_courses = str(university.get("uet_remaining_courses", ""))
             status = str(
@@ -2461,7 +2520,7 @@ class UniversitiesPage(QWidget):
             )
 
             searchable = " ".join(
-                [name, country, email, website, host_courses, uet_courses]
+                [name, country, email, website, tuition_fees, host_courses, uet_courses]
             ).casefold()
 
             if search_query and search_query not in searchable:
@@ -2488,7 +2547,7 @@ class UniversitiesPage(QWidget):
         self._render_current_page()
 
         self.total_label.setText(
-            f"TOTAL: {len(self.universities)}"
+            f"TOTAL: {len(self.filtered_universities)}"
         )
 
     def _apply_selected_filters(self):
@@ -2533,6 +2592,7 @@ class UniversitiesPage(QWidget):
         if column == 0:
             return
 
+        column -= 1  # Translate table column to university data field.
         if column == self.sort_column:
             self.sort_ascending = not self.sort_ascending
         else:
@@ -2566,12 +2626,14 @@ class UniversitiesPage(QWidget):
             uet_courses = str(university.get("uet_remaining_courses", "")).casefold()
 
             website = str(university.get("website", "")).casefold()
+            tuition_fees = str(university.get("tuition_fees", "")).casefold()
 
             values = {
-                1: name.casefold(),
-                2: country.casefold(),
-                3: website,
-                4: email.casefold(),
+                0: name.casefold(),
+                1: country.casefold(),
+                2: website,
+                3: email.casefold(),
+                4: tuition_fees,
                 5: host_courses,
                 6: uet_courses,
                 7: self._status_sort_key(status),
@@ -2612,6 +2674,26 @@ class UniversitiesPage(QWidget):
     # SELECTION
     # ---------------------------------------------------------
 
+
+    def _on_university_row_clicked(self, row, column):
+        # Clicking the checkbox itself is handled by itemChanged.
+        if column == 0:
+            return
+
+        checkbox_item = self.table.item(row, 0)
+
+        if checkbox_item is None:
+            return
+
+        new_state = (
+            Qt.CheckState.Unchecked
+            if checkbox_item.checkState() == Qt.CheckState.Checked
+            else Qt.CheckState.Checked
+        )
+
+        checkbox_item.setCheckState(new_state)
+
+
     def _on_table_item_changed(self, item):
         if item.column() != 0:
             return
@@ -2632,37 +2714,6 @@ class UniversitiesPage(QWidget):
 
         self._update_selection_controls()
 
-    def _toggle_select_page(self, checked):
-        if not hasattr(self, "table"):
-            return
-
-        self.table.blockSignals(True)
-
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-
-            if item is None:
-                continue
-
-            university_id = item.data(
-                Qt.ItemDataRole.UserRole
-            )
-
-            if university_id is None:
-                continue
-
-            university_id = int(university_id)
-
-            if checked:
-                self.selected_ids.add(university_id)
-                item.setCheckState(Qt.CheckState.Checked)
-            else:
-                self.selected_ids.discard(university_id)
-                item.setCheckState(Qt.CheckState.Unchecked)
-
-        self.table.blockSignals(False)
-        self._update_selection_controls()
-
     def _get_checked_universities(self):
         records = {
             int(item["id"]): item
@@ -2675,6 +2726,7 @@ class UniversitiesPage(QWidget):
             if university_id in records
         ]
 
+
     def _update_selection_controls(self):
         if not hasattr(self, "table"):
             return
@@ -2683,9 +2735,13 @@ class UniversitiesPage(QWidget):
             int(item["id"])
             for item in self.universities
         }
+
+        # Remove IDs that no longer exist.
         self.selected_ids.intersection_update(active_ids)
 
         selected_count = len(self.selected_ids)
+        total_count = len(active_ids)
+
         self.selected_count_label.setText(
             f"{selected_count} selected"
         )
@@ -2694,37 +2750,23 @@ class UniversitiesPage(QWidget):
             self._selected_university() is not None
         )
 
-        page_ids = set()
-
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-
-            if item is not None:
-                value = item.data(Qt.ItemDataRole.UserRole)
-
-                if value is not None:
-                    page_ids.add(int(value))
-
-        selected_on_page = len(
-            page_ids.intersection(self.selected_ids)
-        )
-
-        self.select_all_checkbox.blockSignals(True)
-
-        if not page_ids or selected_on_page == 0:
-            self.select_all_checkbox.setCheckState(
-                Qt.CheckState.Unchecked
-            )
-        elif selected_on_page == len(page_ids):
-            self.select_all_checkbox.setCheckState(
-                Qt.CheckState.Checked
-            )
+        if total_count > 0 and selected_count == total_count:
+            state = Qt.CheckState.Checked
         else:
-            self.select_all_checkbox.setCheckState(
-                Qt.CheckState.PartiallyChecked
-            )
+            state = Qt.CheckState.Unchecked
 
-        self.select_all_checkbox.blockSignals(False)
+        self.select_all_universities_checkbox.blockSignals(True)
+        self.select_all_universities_checkbox.setCheckState(state)
+        self.select_all_universities_checkbox.blockSignals(False)
+
+
+    def _toggle_select_all_universities(self, checked):
+        all_ids = {int(item["id"]) for item in self.universities}
+        if checked:
+            self.selected_ids.update(all_ids)
+        else:
+            self.selected_ids.difference_update(all_ids)
+        self._render_current_page()
 
     # ---------------------------------------------------------
     # ROW SELECTION / EDIT
@@ -2897,7 +2939,8 @@ class UniversitiesPage(QWidget):
                 current_status=data["current_status"],
                 website=data["website"],
                 host_courses=data["host_courses"],
-                uet_remaining_courses=data["uet_remaining_courses"]
+                uet_remaining_courses=data["uet_remaining_courses"],
+                tuition_fees=data["tuition_fees"]
             )
         except Exception as error:
             self.show_notification(
@@ -2955,7 +2998,8 @@ class UniversitiesPage(QWidget):
                 website=data["website"],
                 current_status=data["current_status"],
                 host_courses=data["host_courses"],
-                uet_remaining_courses=data["uet_remaining_courses"]
+                uet_remaining_courses=data["uet_remaining_courses"],
+                tuition_fees=data["tuition_fees"]
             )
         except Exception as error:
             self.show_notification(
@@ -2973,3 +3017,57 @@ class UniversitiesPage(QWidget):
             f"{data['name']} was updated successfully.",
             "success"
         )
+
+    def _go_to_page(self, page):
+        if 0 <= page < self._get_page_count():
+            self.current_page = page
+            self._render_current_page()
+
+
+    def _refresh_page_slider(self, page_count):
+        while self.page_slider_layout.count():
+            item = self.page_slider_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if page_count <= 7:
+            pages = list(range(page_count))
+        else:
+            start = max(0, min(self.current_page - 2, page_count - 5))
+            pages = list(range(start, start + 5))
+
+        for page in pages:
+            button = QPushButton(str(page + 1))
+            button.setFixedSize(32, 30)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            if page == self.current_page:
+                button.setStyleSheet("""
+                    QPushButton {
+                        background: #66D5FF;
+                        color: #071827;
+                        border: 1px solid #8AE1FF;
+                        border-radius: 9px;
+                        font-weight: 900;
+                    }
+                """)
+            else:
+                button.setStyleSheet("""
+                    QPushButton {
+                        background: #192B40;
+                        color: #AFC2D8;
+                        border: 1px solid #304A67;
+                        border-radius: 9px;
+                        font-weight: 700;
+                    }
+                    QPushButton:hover {
+                        background: #245477;
+                        border-color: #45B9F2;
+                    }
+                """)
+
+            button.clicked.connect(
+                lambda checked=False, p=page: self._go_to_page(p)
+            )
+
+            self.page_slider_layout.addWidget(button)
