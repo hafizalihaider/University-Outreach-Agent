@@ -3,7 +3,15 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QRectF, QVariantAnimation, QEasingCurve, QTimer
+from PySide6.QtCore import (
+    Qt,
+    QRectF,
+    QVariantAnimation,
+    QEasingCurve,
+    QTimer,
+    QPropertyAnimation,
+    Signal,
+)
 from PySide6.QtGui import QColor, QPainter, QPen, QFont
 from PySide6.QtWidgets import (
     QWidget,
@@ -213,32 +221,59 @@ class DashboardHeader(QWidget):
         self.eyebrow.setText(eyebrow)
 
 
+
+
 class AnimatedNumber(QLabel):
-    """A numeric label that animates from its previous value to its new value."""
+    """Reusable animated integer label for all dashboard counters."""
 
     def __init__(self, value=0, parent=None):
-        super().__init__(str(value), parent)
-        self._value = int(value)
+        value = int(value)
+        super().__init__(f"{value:,}", parent)
+
+        self._value = value
+        self._target_value = value
         self._animation = None
+
         self.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            Qt.AlignmentFlag.AlignRight |
+            Qt.AlignmentFlag.AlignVCenter
         )
+
+    @property
+    def current_value(self):
+        return self._value
 
     def set_animated_value(self, target):
         target = max(0, int(target))
+
+        if target == self._target_value:
+            return
+
         if self._animation is not None:
             self._animation.stop()
+            self._animation.deleteLater()
+            self._animation = None
 
         start = self._value
+        self._target_value = target
+
+        if start == target:
+            self._value = target
+            self.setText(f"{target:,}")
+            return
+
         animation = QVariantAnimation(self)
         animation.setStartValue(start)
         animation.setEndValue(target)
-        animation.setDuration(650)
+        animation.setDuration(900)
         animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+
         animation.valueChanged.connect(self._update_value)
         animation.finished.connect(
-            lambda target_value=target: self._finish_value(target_value)
+            lambda a=animation, t=target:
+                self._finish_animation(a, t)
         )
+
         self._animation = animation
         animation.start()
 
@@ -246,10 +281,25 @@ class AnimatedNumber(QLabel):
         self._value = int(value)
         self.setText(f"{self._value:,}")
 
-    def _finish_value(self, value):
-        self._value = int(value)
+    def _finish_animation(self, animation, target):
+        self._value = int(target)
+        self._target_value = int(target)
         self.setText(f"{self._value:,}")
 
+        if self._animation is animation:
+            self._animation = None
+
+        animation.deleteLater()
+
+    def reset_to_zero(self):
+        if self._animation is not None:
+            self._animation.stop()
+            self._animation.deleteLater()
+            self._animation = None
+
+        self._value = 0
+        self._target_value = 0
+        self.setText("0")
 
 class KpiCard(QFrame):
     """Distinct KPI tile with an accent rail, descriptor, and animated value."""
@@ -345,61 +395,96 @@ class KpiCard(QFrame):
         self.value_label.set_animated_value(value)
 
 
+
 class StatusDonut(QWidget):
-    """Custom-painted segmented donut chart."""
+    """Animated application-status donut and central total counter."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
+
         self.counts = {status: 0 for status in STATUS_ORDER}
         self.total = 0
-        self.reveal = 1.0
         self.display_total = 0
-        self.setFixedSize(176, 176)
+        self._total_target = 0
+        self.reveal = 1.0
+
+        self.setFixedSize(165, 165)
         self.setSizePolicy(
             QSizePolicy.Policy.Fixed,
             QSizePolicy.Policy.Fixed,
         )
+
         self._animation = None
         self._total_animation = None
 
     def set_data(self, counts):
-        self.counts = {
+        new_counts = {
             status: max(0, int(counts.get(status, 0)))
             for status in STATUS_ORDER
         }
-        self.total = sum(self.counts.values())
-        self.reveal = 0.0
 
-        if self._total_animation is not None:
-            self._total_animation.stop()
-        total_animation = QVariantAnimation(self)
-        total_animation.setStartValue(self.display_total)
-        total_animation.setEndValue(self.total)
-        total_animation.setDuration(750)
-        total_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        total_animation.valueChanged.connect(self._set_display_total)
-        self._total_animation = total_animation
-        total_animation.start()
+        counts_changed = new_counts != self.counts
 
-        if self._animation is not None:
-            self._animation.stop()
+        self.counts = new_counts
+        self.total = sum(new_counts.values())
 
-        animation = QVariantAnimation(self)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setDuration(850)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.valueChanged.connect(self._set_reveal)
-        self._animation = animation
-        animation.start()
-        self.update()
+        # Animate the central total only when its target changes.
+        if self.total != self._total_target:
+            if self._total_animation is not None:
+                self._total_animation.stop()
+                self._total_animation.deleteLater()
 
-    def _set_reveal(self, value):
-        self.reveal = float(value)
+            self._total_target = self.total
+
+            animation = QVariantAnimation(self)
+            animation.setStartValue(self.display_total)
+            animation.setEndValue(self.total)
+            animation.setDuration(900)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            animation.valueChanged.connect(self._set_display_total)
+            animation.finished.connect(
+                lambda a=animation, t=self.total:
+                    self._finish_total_animation(a, t)
+            )
+
+            self._total_animation = animation
+            animation.start()
+
+        # Animate the segments only if their distribution changes.
+        if counts_changed:
+            if self._animation is not None:
+                self._animation.stop()
+                self._animation.deleteLater()
+
+            self.reveal = 0.0
+
+            animation = QVariantAnimation(self)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setDuration(950)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            animation.valueChanged.connect(self._set_reveal)
+
+            self._animation = animation
+            animation.start()
+
         self.update()
 
     def _set_display_total(self, value):
         self.display_total = int(value)
+        self.update()
+
+    def _finish_total_animation(self, animation, target):
+        self.display_total = int(target)
+        self.update()
+
+        if self._total_animation is animation:
+            self._total_animation = None
+
+        animation.deleteLater()
+
+    def _set_reveal(self, value):
+        self.reveal = float(value)
         self.update()
 
     def paintEvent(self, event):
@@ -407,6 +492,7 @@ class StatusDonut(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         side = min(self.width(), self.height()) - 24
+
         rect = QRectF(
             (self.width() - side) / 2,
             (self.height() - side) / 2,
@@ -414,221 +500,585 @@ class StatusDonut(QWidget):
             side,
         )
 
-        base_pen = QPen(QColor("#29394D"), 17)
+        ring_width = 16
+
+        base_pen = QPen(QColor("#29394D"), ring_width)
         base_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         painter.setPen(base_pen)
         painter.drawArc(rect, 0, 360 * 16)
 
         if self.total > 0:
             start_angle = 90.0
-            gap_degrees = 2.2
+
             for status in STATUS_ORDER:
-                count = self.counts.get(status, 0)
+                count = self.counts[status]
+
                 if count <= 0:
                     continue
 
                 full_span = (count / self.total) * 360.0
-                visible_span = max(0.0, full_span - gap_degrees)
+                visible_span = max(0.0, full_span - 2.2)
                 visible_span *= self.reveal
 
-                pen = QPen(QColor(STATUS_COLORS[status]), 17)
+                pen = QPen(
+                    QColor(STATUS_COLORS[status]),
+                    ring_width,
+                )
                 pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+
                 painter.setPen(pen)
                 painter.drawArc(
                     rect,
                     int(start_angle * 16),
                     -int(visible_span * 16),
                 )
+
                 start_angle -= full_span
 
+        center_y = self.height() / 2
+
         painter.setPen(QColor("#F0F5FC"))
-        font = QFont("Segoe UI", 23, QFont.Weight.Bold)
-        painter.setFont(font)
+        painter.setFont(QFont("Segoe UI", 24, QFont.Weight.Bold))
+
+        number_rect = QRectF(
+            0, center_y - 27, self.width(), 34
+        )
+
         painter.drawText(
-            self.rect().adjusted(0, -4, 0, -4),
+            number_rect,
             Qt.AlignmentFlag.AlignCenter,
             f"{self.display_total:,}",
         )
 
         painter.setPen(QColor("#91A5BC"))
-        small_font = QFont("Segoe UI", 8)
-        painter.setFont(small_font)
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+
+        label_rect = QRectF(
+            0, center_y + 8, self.width(), 19
+        )
+
         painter.drawText(
-            self.rect().adjusted(0, 37, 0, 0),
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+            label_rect,
+            Qt.AlignmentFlag.AlignCenter,
             "UNIVERSITIES",
         )
+
         painter.end()
+    def reset_animation(self):
+        for attribute in ("_animation", "_total_animation"):
+            animation = getattr(self, attribute, None)
+
+            if animation is not None:
+                animation.stop()
+                animation.deleteLater()
+                setattr(self, attribute, None)
+
+        self.counts = {status: 0 for status in STATUS_ORDER}
+        self.total = 0
+        self.display_total = 0
+        self._total_target = 0
+        self.reveal = 0.0
+        self.update()
+
 
 
 class StatusRow(QWidget):
+    """Status metric with animated count, percentage and progress bar."""
+
     def __init__(self, status):
         super().__init__()
+
         self.status = status
+        self.accent = STATUS_COLORS[status]
+
+        self._display_percent = 0.0
+        self._percent_target = 0.0
+        self._bar_target = 0
+
+        self._percent_animation = None
+        self._bar_animation = None
+
+        self.setObjectName("StatusRow")
+        self.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        self.setStyleSheet("""
+            QWidget#StatusRow {
+                background: transparent;
+                border: none;
+            }
+        """)
+
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 1, 0, 1)
-        layout.setSpacing(5)
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(7)
+
+        # Center the status name, number and bar vertically
+        # when the row receives additional available height.
+        layout.addStretch(1)
 
         top = QHBoxLayout()
         top.setSpacing(8)
 
+        marker = QLabel("●")
+        marker.setFixedWidth(13)
+        marker.setStyleSheet(f"""
+            color: {self.accent};
+            background: transparent;
+            border: none;
+            font-size: 9pt;
+        """)
+
         self.name_label = QLabel(status)
-        self.name_label.setObjectName("StatusName")
+        self.name_label.setStyleSheet(f"""
+            color: {self.accent};
+            background: transparent;
+            border: none;
+            font-size: 9pt;
+            font-weight: 700;
+        """)
 
         self.count_label = AnimatedNumber(0)
-        self.count_label.setObjectName("StatusCount")
-        self.count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.count_label.setMinimumWidth(28)
-        self.count_label.setStyleSheet(
-            "color: #EDF3FA; background: transparent; border: none; font-size: 9pt; font-weight: 700;"
-        )
+        self.count_label.setMinimumWidth(35)
+        self.count_label.setStyleSheet(f"""
+            color: {self.accent};
+            background: transparent;
+            border: none;
+            font-size: 9pt;
+            font-weight: 800;
+        """)
 
+        self.percent_label = QLabel("0.0%")
+        self.percent_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight |
+            Qt.AlignmentFlag.AlignVCenter
+        )
+        self.percent_label.setMinimumWidth(52)
+        self.percent_label.setStyleSheet(f"""
+            color: {self.accent};
+            background: transparent;
+            border: none;
+            font-size: 9pt;
+            font-weight: 700;
+        """)
+
+        top.addWidget(marker)
         top.addWidget(self.name_label, 1)
         top.addWidget(self.count_label)
+        top.addWidget(self.percent_label)
 
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(7)
+        self.bar.setFixedHeight(8)
+
         self.bar.setStyleSheet(f"""
             QProgressBar {{
                 background: #26374A;
                 border: none;
                 border-radius: 3px;
             }}
+
             QProgressBar::chunk {{
-                background: {STATUS_COLORS[status]};
+                background: {self.accent};
+                border: none;
                 border-radius: 3px;
             }}
         """)
 
         layout.addLayout(top)
         layout.addWidget(self.bar)
-
-        self._animation = None
-        self.setStyleSheet("""
-            QLabel#StatusName {
-                color: #B8C7D9;
-                font-size: 9pt;
-            }
-            QLabel#StatusCount {
-                color: #EDF3FA;
-                font-size: 9pt;
-                font-weight: 700;
-            }
-        """)
+        layout.addStretch(1)
 
     def set_data(self, count, fraction):
+        fraction = max(0.0, min(1.0, float(fraction)))
+
+        # 1. Animate the status count.
         self.count_label.set_animated_value(count)
-        target = max(0, min(1000, int(fraction * 1000)))
 
-        if self._animation is not None:
-            self._animation.stop()
+        # 2. Animate the percentage.
+        target_percent = fraction * 100.0
 
-        animation = QVariantAnimation(self)
-        animation.setStartValue(self.bar.value())
-        animation.setEndValue(target)
-        animation.setDuration(700)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.valueChanged.connect(self.bar.setValue)
-        self._animation = animation
-        animation.start()
+        if target_percent != self._percent_target:
+            if self._percent_animation is not None:
+                self._percent_animation.stop()
+                self._percent_animation.deleteLater()
+
+            self._percent_target = target_percent
+
+            animation = QVariantAnimation(self)
+            animation.setStartValue(self._display_percent)
+            animation.setEndValue(target_percent)
+            animation.setDuration(950)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            animation.valueChanged.connect(self._update_percent)
+            animation.finished.connect(
+                lambda a=animation, t=target_percent:
+                    self._finish_percent(a, t)
+            )
+
+            self._percent_animation = animation
+            animation.start()
+
+        # 3. Animate the progress bar.
+        target_bar = int(fraction * 1000)
+
+        if target_bar != self._bar_target:
+            if self._bar_animation is not None:
+                self._bar_animation.stop()
+                self._bar_animation.deleteLater()
+
+            self._bar_target = target_bar
+
+            animation = QVariantAnimation(self)
+            animation.setStartValue(self.bar.value())
+            animation.setEndValue(target_bar)
+            animation.setDuration(950)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            animation.valueChanged.connect(
+                lambda value: self.bar.setValue(int(value))
+            )
+
+            self._bar_animation = animation
+            animation.start()
+
+    def _update_percent(self, value):
+        self._display_percent = float(value)
+        self.percent_label.setText(
+            f"{self._display_percent:.1f}%"
+        )
+
+    def _finish_percent(self, animation, target):
+        self._display_percent = float(target)
+        self.percent_label.setText(
+            f"{self._display_percent:.1f}%"
+        )
+
+        if self._percent_animation is animation:
+            self._percent_animation = None
+
+        animation.deleteLater()
+    def reset_animation(self):
+        self.count_label.reset_to_zero()
+
+        for attribute in ("_percent_animation", "_bar_animation"):
+            animation = getattr(self, attribute, None)
+
+            if animation is not None:
+                animation.stop()
+                animation.deleteLater()
+                setattr(self, attribute, None)
+
+        self._display_percent = 0.0
+        self._percent_target = 0.0
+        self.percent_label.setText("0.0%")
+
+        self._bar_target = 0
+        self.bar.setValue(0)
+
 
 
 class PipelineGroup(QWidget):
-    """Flat expandable status row; university details are plain text, not cards."""
+    """Expandable pipeline group with animated university details."""
 
-    def __init__(self, status, universities):
+    expansion_changed = Signal(object, bool)
+
+    def __init__(self, status, universities, start_count=0):
         super().__init__()
+
         self.status = status
+        self.accent = STATUS_COLORS[status]
+        self._children_animation = None
+
         self.setObjectName("PipelineGroup")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet("background: transparent; border: none;")
+        self.setStyleSheet(
+            "background: transparent; border: none;"
+        )
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(3)
+        outer.setSpacing(2)
+
+        # ---------------- HEADER ----------------
 
         header = QWidget()
-        header.setStyleSheet("background: transparent; border: none;")
+        header.setStyleSheet(
+            "background: transparent; border: none;"
+        )
+
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(0, 3, 0, 3)
-        header_layout.setSpacing(9)
+        header_layout.setSpacing(10)
 
         self.toggle = QToolButton()
         self.toggle.setObjectName("PipelineToggle")
-        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
         self.toggle.setText(status)
-        self.toggle.setCheckable(True)
+        self.toggle.setCheckable(bool(universities))
+        self.toggle.setEnabled(bool(universities))
         self.toggle.setChecked(False)
-        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.toggle.setArrowType(
+            Qt.ArrowType.RightArrow
+            if universities
+            else Qt.ArrowType.NoArrow
+        )
+
+        self.toggle.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+
         self.toggle.setStyleSheet(f"""
             QToolButton#PipelineToggle {{
-                color: {STATUS_COLORS[status]};
+                color: {self.accent};
                 background: transparent;
                 border: none;
                 text-align: left;
                 font-size: 10pt;
-                font-weight: 650;
-                padding: 5px 0;
+                font-weight: 700;
+                padding: 7px 2px;
             }}
-            QToolButton#PipelineToggle:hover {{ color: #F0F5FC; }}
+
+            QToolButton#PipelineToggle:hover {{
+                color: #F0F5FC;
+            }}
+
+            QToolButton#PipelineToggle:disabled {{
+                color: {self.accent};
+            }}
         """)
 
-        count = AnimatedNumber(0)
-        count.setObjectName("PipelineCount")
-        count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        count.setMinimumWidth(28)
-        count.setStyleSheet("color: #EAF1F9; background: transparent; border: none; font-size: 9pt; font-weight: 700;")
-        count.set_animated_value(len(universities))
+        # Animated status count.
+        self.count_label = AnimatedNumber(start_count)
+        self.count_label.setObjectName("PipelineCount")
+        self.count_label.setMinimumWidth(30)
+
+        self.count_label.setStyleSheet("""
+            color: #EAF1F9;
+            background: transparent;
+            border: none;
+            font-size: 9pt;
+            font-weight: 800;
+        """)
 
         header_layout.addWidget(self.toggle, 1)
-        header_layout.addWidget(count, 0)
+        header_layout.addWidget(self.count_label)
+
         outer.addWidget(header)
 
+        # ---------------- EXPANDED CONTENT ----------------
+
         self.children_panel = QWidget()
-        self.children_panel.setStyleSheet("background: transparent; border: none;")
-        child_layout = QVBoxLayout(self.children_panel)
-        child_layout.setContentsMargins(28, 2, 4, 7)
-        child_layout.setSpacing(7)
+        self.children_panel.setObjectName(
+            "PipelineUniversityList"
+        )
+        self.children_panel.setStyleSheet("""
+            QWidget#PipelineUniversityList {
+                background: transparent;
+                border: none;
+            }
+        """)
 
-        for university in universities:
-            name = str(university.get("university_name") or "Unnamed university").strip()
-            country = str(university.get("country") or "Country not specified").strip()
+        self.children_layout = QVBoxLayout(
+            self.children_panel
+        )
+        self.children_layout.setContentsMargins(
+            28, 5, 5, 9
+        )
+        self.children_layout.setSpacing(7)
 
+        section_label = QLabel("UNIVERSITIES")
+        section_label.setStyleSheet("""
+            color: #8297AF;
+            background: transparent;
+            border: none;
+            font-size: 8pt;
+            font-weight: 750;
+            letter-spacing: 1px;
+            padding-bottom: 3px;
+        """)
+
+        self.children_layout.addWidget(section_label)
+
+        for index, university in enumerate(universities):
+            name = str(
+                university.get("university_name")
+                or "Unnamed university"
+            ).strip()
+
+            country = str(
+                university.get("country")
+                or "Country not specified"
+            ).strip()
+
+            # One university entry, without a separate card.
             entry = QWidget()
-            entry.setStyleSheet("background: transparent; border: none;")
-            entry_layout = QVBoxLayout(entry)
-            entry_layout.setContentsMargins(0, 0, 0, 0)
-            entry_layout.setSpacing(1)
+            entry.setStyleSheet(
+                "background: transparent; border: none;"
+            )
+
+            entry_layout = QHBoxLayout(entry)
+            entry_layout.setContentsMargins(0, 2, 0, 2)
+            entry_layout.setSpacing(10)
+
+            # Status-colored vertical marker.
+            marker = QFrame()
+            marker.setFixedWidth(3)
+            marker.setMinimumHeight(34)
+            marker.setStyleSheet(f"""
+                background: {self.accent};
+                border: none;
+                border-radius: 1px;
+            """)
+
+            details = QVBoxLayout()
+            details.setContentsMargins(0, 0, 0, 0)
+            details.setSpacing(2)
 
             name_label = QLabel(name)
             name_label.setWordWrap(True)
-            name_label.setStyleSheet("color: #E6EEF8; background: transparent; border: none; font-size: 9pt; font-weight: 600; padding: 0;")
+            name_label.setStyleSheet("""
+                color: #EAF1F9;
+                background: transparent;
+                border: none;
+                font-size: 9.5pt;
+                font-weight: 650;
+                padding: 0;
+            """)
 
             country_label = QLabel(country)
             country_label.setWordWrap(True)
-            country_label.setStyleSheet("color: #8297AF; background: transparent; border: none; font-size: 8pt; padding: 0;")
+            country_label.setStyleSheet("""
+                color: #8297AF;
+                background: transparent;
+                border: none;
+                font-size: 8pt;
+                padding: 0;
+            """)
 
-            entry_layout.addWidget(name_label)
-            entry_layout.addWidget(country_label)
-            child_layout.addWidget(entry)
+            details.addWidget(name_label)
+            details.addWidget(country_label)
 
-        if not universities:
-            empty = QLabel("No universities in this status.")
-            empty.setStyleSheet("color: #8297AF; background: transparent; border: none; font-size: 8.5pt; padding: 3px 0;")
-            child_layout.addWidget(empty)
+            entry_layout.addWidget(marker)
+            entry_layout.addLayout(details, 1)
 
+            self.children_layout.addWidget(entry)
+
+            # Subtle separator between universities.
+            if index < len(universities) - 1:
+                separator = QFrame()
+                separator.setFixedHeight(1)
+                separator.setStyleSheet("""
+                    background: #26374A;
+                    border: none;
+                """)
+                self.children_layout.addWidget(separator)
+
+        self.children_panel.setMaximumHeight(0)
         self.children_panel.setVisible(False)
-        outer.addWidget(self.children_panel)
-        self.toggle.toggled.connect(self._toggle_children)
 
-    def _toggle_children(self, checked):
-        self.toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
-        self.children_panel.setVisible(checked)
+        outer.addWidget(self.children_panel)
+
+        self.toggle.toggled.connect(self._on_toggle)
+
+        # Animate the status count.
+        self.count_label.set_animated_value(len(universities))
+
+    # ---------------- EXPANSION ----------------
+
+    def _on_toggle(self, expanded):
+        self._toggle_children(expanded)
+        self.expansion_changed.emit(self, expanded)
+
+    def set_expanded(self, expanded):
+        """Expand or collapse without emitting another toggle signal."""
+
+        expanded = bool(expanded)
+
+        if not self.toggle.isEnabled():
+            return
+
+        if self.toggle.isChecked() == expanded:
+            return
+
+        self.toggle.blockSignals(True)
+        self.toggle.setChecked(expanded)
+        self.toggle.blockSignals(False)
+
+        self._toggle_children(expanded)
+
+    def _toggle_children(self, expanded):
+        self.toggle.setArrowType(
+            Qt.ArrowType.DownArrow
+            if expanded
+            else Qt.ArrowType.RightArrow
+        )
+
+        if self._children_animation is not None:
+            self._children_animation.stop()
+            self._children_animation.deleteLater()
+            self._children_animation = None
+
+        if expanded:
+            self.children_panel.setVisible(True)
+            self.children_panel.setMaximumHeight(0)
+
+            target_height = max(
+                1,
+                self.children_layout.sizeHint().height() + 4,
+            )
+
+            start_height = 0
+            end_height = target_height
+
+        else:
+            start_height = self.children_panel.height()
+            end_height = 0
+
+            self.children_panel.setMaximumHeight(
+                max(0, start_height)
+            )
+
+        animation = QPropertyAnimation(
+            self.children_panel,
+            b"maximumHeight",
+            self,
+        )
+
+        animation.setStartValue(start_height)
+        animation.setEndValue(end_height)
+        animation.setDuration(240)
+        animation.setEasingCurve(
+            QEasingCurve.Type.OutCubic
+        )
+
+        animation.finished.connect(
+            lambda a=animation, e=expanded:
+                self._finish_children_animation(a, e)
+        )
+
+        self._children_animation = animation
+        animation.start()
+
+    def _finish_children_animation(self, animation, expanded):
+        if self._children_animation is animation:
+            self._children_animation = None
+
+        if expanded:
+            self.children_panel.setMaximumHeight(16777215)
+        else:
+            self.children_panel.setVisible(False)
+            self.children_panel.setMaximumHeight(0)
+
+        animation.deleteLater()
 
 
 class Dashboard(QWidget):
@@ -640,16 +1090,22 @@ class Dashboard(QWidget):
         self.kpi_cards = {}
         self.status_rows = {}
         self.pipeline_groups = []
+        self.pipeline_count_values = {
+            status: 0 for status in STATUS_ORDER
+        }
 
         self._build_ui()
-        self.refresh()
+
 
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(17)
+        root.setSpacing(15)
 
-        # Four approved KPI cards.
+        # =========================================================
+        # 1. KPI CARDS
+        # =========================================================
+
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(13)
 
@@ -661,15 +1117,27 @@ class Dashboard(QWidget):
         )
 
         for title, icon_name, descriptor in card_specs:
-            card = KpiCard(title, icon_name, KPI_COLORS[title], descriptor)
+            card = KpiCard(
+                title,
+                icon_name,
+                KPI_COLORS[title],
+                descriptor,
+            )
             self.kpi_cards[title] = card
             kpi_row.addWidget(card, 1)
 
         root.addLayout(kpi_row)
 
-        # Main dashboard panels.
+        # =========================================================
+        # 2. MAIN PANELS
+        # =========================================================
+
         panels_row = QHBoxLayout()
         panels_row.setSpacing(15)
+
+        # =========================================================
+        # 3. APPLICATION STATUS PANEL
+        # =========================================================
 
         status_panel = QFrame()
         status_panel.setObjectName("DashboardPanel")
@@ -680,23 +1148,29 @@ class Dashboard(QWidget):
         )
 
         status_layout = QVBoxLayout(status_panel)
-        status_layout.setContentsMargins(19, 17, 19, 18)
-        status_layout.setSpacing(14)
+        status_layout.setContentsMargins(19, 14, 19, 14)
+        status_layout.setSpacing(5)
 
+        # Panel heading.
         status_heading = QHBoxLayout()
         status_heading.setSpacing(10)
+
         status_icon = QLabel()
         status_icon.setFixedSize(25, 25)
         status_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        status_icon.setPixmap(make_icon("dashboard", "#70CFFF", 23).pixmap(23, 23))
+        status_icon.setPixmap(
+            make_icon("pie-chart", "#70CFFF", 23).pixmap(23, 23)
+        )
+
         status_title = QLabel("Application Status")
         status_title.setObjectName("PanelTitle")
+
         status_heading.addWidget(status_icon)
         status_heading.addWidget(status_title)
         status_heading.addStretch(1)
 
         status_subtitle = QLabel(
-            "Distribution of active universities across the outreach pipeline."
+            "University application distribution."
         )
         status_subtitle.setObjectName("PanelSubtitle")
         status_subtitle.setWordWrap(True)
@@ -704,27 +1178,98 @@ class Dashboard(QWidget):
         status_layout.addLayout(status_heading)
         status_layout.addWidget(status_subtitle)
 
-        status_content = QHBoxLayout()
-        status_content.setSpacing(12)
+        # ---------------------------------------------------------
+        # Donut chart: centered horizontally.
+        # ---------------------------------------------------------
 
-        self.donut = StatusDonut()
-        status_content.addWidget(
-            self.donut,
-            0,
-            Qt.AlignmentFlag.AlignVCenter,
+        donut_container = QWidget()
+        donut_container.setStyleSheet(
+            "background: transparent; border: none;"
         )
 
+        donut_layout = QVBoxLayout(donut_container)
+        donut_layout.setContentsMargins(0, 2, 0, 0)
+        donut_layout.setSpacing(5)
+        donut_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.donut = StatusDonut()
+
+        # Smaller donut leaves enough room for all eight status rows.
+        self.donut.setFixedSize(180, 180)
+
+        donut_layout.addWidget(
+            self.donut,
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
+
+        total_applications = QLabel("TOTAL APPLICATIONS")
+        total_applications.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        total_applications.setStyleSheet("""
+            QLabel {
+                color: #91A5BC;
+                background: transparent;
+                border: none;
+                font-size: 8pt;
+                font-weight: 750;
+                letter-spacing: 1.2px;
+            }
+        """)
+
+        donut_layout.addWidget(total_applications)
+
+        status_layout.addWidget(donut_container)
+
+        # ---------------------------------------------------------
+        # Status breakdown heading.
+        # ---------------------------------------------------------
+
+        breakdown_heading = QHBoxLayout()
+        breakdown_heading.setContentsMargins(0, 3, 0, 0)
+        breakdown_heading.setSpacing(8)
+
+        breakdown_icon = QLabel()
+        breakdown_icon.setFixedSize(18, 18)
+        breakdown_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        breakdown_icon.setPixmap(
+            make_icon("list", "#8EA9C7", 17).pixmap(17, 17)
+        )
+
+        breakdown_title = QLabel("Status Breakdown")
+        breakdown_title.setStyleSheet("""
+            color: #DCE7F4;
+            background: transparent;
+            border: none;
+            font-size: 10pt;
+            font-weight: 750;
+        """)
+
+        breakdown_heading.addWidget(breakdown_icon)
+        breakdown_heading.addWidget(breakdown_title)
+        breakdown_heading.addStretch(1)
+
+        status_layout.addLayout(breakdown_heading)
+
+        # ---------------------------------------------------------
+        # Eight flat status rows.
+        # ---------------------------------------------------------
+
         rows_column = QVBoxLayout()
-        rows_column.setSpacing(8)
+        rows_column.setContentsMargins(0, 3, 0, 3)
+        rows_column.setSpacing(5)
 
         for status in STATUS_ORDER:
             row = StatusRow(status)
             self.status_rows[status] = row
-            rows_column.addWidget(row)
 
-        rows_column.addStretch(1)
-        status_content.addLayout(rows_column, 1)
-        status_layout.addLayout(status_content, 1)
+            # Equal vertical allocation for all eight rows.
+            rows_column.addWidget(row, 1)
+
+        status_layout.addLayout(rows_column, 1)
+
+        # =========================================================
+        # 4. UNIVERSITY PIPELINE PANEL
+        # =========================================================
 
         pipeline_panel = QFrame()
         pipeline_panel.setObjectName("DashboardPanel")
@@ -740,12 +1285,17 @@ class Dashboard(QWidget):
 
         pipeline_heading = QHBoxLayout()
         pipeline_heading.setSpacing(10)
+
         pipeline_icon = QLabel()
         pipeline_icon.setFixedSize(25, 25)
         pipeline_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pipeline_icon.setPixmap(make_icon("history", "#70CFFF", 23).pixmap(23, 23))
+        pipeline_icon.setPixmap(
+            make_icon("history", "#70CFFF", 23).pixmap(23, 23)
+        )
+
         pipeline_title = QLabel("University Pipeline")
         pipeline_title.setObjectName("PanelTitle")
+
         pipeline_heading.addWidget(pipeline_icon)
         pipeline_heading.addWidget(pipeline_title)
         pipeline_heading.addStretch(1)
@@ -759,40 +1309,60 @@ class Dashboard(QWidget):
         pipeline_layout.addLayout(pipeline_heading)
         pipeline_layout.addWidget(pipeline_subtitle)
 
+        # Scrollable university pipeline.
         self.pipeline_scroll = QScrollArea()
         self.pipeline_scroll.setObjectName("PipelineScroll")
         self.pipeline_scroll.setWidgetResizable(True)
         self.pipeline_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
         self.pipeline_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
 
         self.pipeline_content = QWidget()
-        self.pipeline_content_layout = QVBoxLayout(self.pipeline_content)
-        self.pipeline_content_layout.setContentsMargins(0, 5, 2, 3)
+
+        self.pipeline_content_layout = QVBoxLayout(
+            self.pipeline_content
+        )
+        self.pipeline_content_layout.setContentsMargins(
+            0, 5, 2, 3
+        )
         self.pipeline_content_layout.setSpacing(8)
+
         self.pipeline_scroll.setWidget(self.pipeline_content)
 
         pipeline_layout.addWidget(self.pipeline_scroll, 1)
 
+        # =========================================================
+        # 5. ADD BOTH PANELS
+        # =========================================================
+
         panels_row.addWidget(status_panel, 1)
         panels_row.addWidget(pipeline_panel, 1)
+
         root.addLayout(panels_row, 1)
+
+        # =========================================================
+        # 6. DASHBOARD STYLING
+        # =========================================================
 
         self.setStyleSheet("""
             QWidget {
                 color: #EAF1F9;
                 font-family: "Segoe UI";
             }
+
             QLabel {
                 background: transparent;
                 border: none;
             }
+
             QFrame#DashboardPanel {
                 background: #111D2B;
                 border: 1px solid #26384D;
                 border-radius: 14px;
             }
+
             QLabel#PanelTitle {
                 color: #F0F5FC;
                 font-size: 17pt;
@@ -801,33 +1371,43 @@ class Dashboard(QWidget):
                 border: none;
                 padding: 0;
             }
+
             QLabel#PanelSubtitle {
                 color: #8FA3BA;
                 font-size: 9pt;
+                background: transparent;
+                border: none;
             }
+
             QScrollArea#PipelineScroll {
                 background: transparent;
                 border: none;
             }
+
             QScrollArea#PipelineScroll QWidget {
                 background: transparent;
             }
+
             QScrollBar:vertical {
                 background: #111D2B;
                 width: 7px;
                 margin: 2px;
                 border: none;
             }
+
             QScrollBar::handle:vertical {
                 background: #40546B;
                 min-height: 24px;
                 border-radius: 3px;
             }
+
             QScrollBar::add-line:vertical,
             QScrollBar::sub-line:vertical {
                 height: 0;
             }
         """)
+
+
 
     def _get_draft_count(self):
         # The database API does not currently expose a total-drafts method.
@@ -894,21 +1474,38 @@ class Dashboard(QWidget):
 
         self._refresh_pipeline(data["universities"], counts)
 
+    def _handle_pipeline_expansion(self, active_group, expanded):
+        """Allow only one pipeline status to remain expanded."""
+
+        if not expanded:
+            return
+
+        for group in self.pipeline_groups:
+            if group is not active_group:
+                group.set_expanded(False)
+
+
     def _refresh_pipeline(self, universities, status_counts):
+        # Clear old groups.
         self.pipeline_groups.clear()
+
         while self.pipeline_content_layout.count():
             item = self.pipeline_content_layout.takeAt(0)
             widget = item.widget()
+
             if widget is not None:
                 widget.deleteLater()
 
+        # Group universities by status.
         grouped = defaultdict(list)
+
         for university in universities:
             status = university.get("current_status")
+
             if status in STATUS_ORDER:
                 grouped[status].append(university)
 
-        # Descending university count; STATUS_ORDER breaks ties consistently.
+        # Highest count first, with STATUS_ORDER resolving ties.
         ordered_statuses = sorted(
             STATUS_ORDER,
             key=lambda status: (
@@ -921,25 +1518,63 @@ class Dashboard(QWidget):
             records = sorted(
                 grouped.get(status, []),
                 key=lambda record: (
-                    str(record.get("university_name") or "").casefold(),
+                    str(
+                        record.get("university_name") or ""
+                    ).casefold(),
                     int(record.get("id") or 0),
                 ),
             )
-            group = PipelineGroup(status, records)
+
+            # Each dashboard opening starts the count at zero.
+            group = PipelineGroup(
+                status,
+                records,
+                start_count=0,
+            )
+
+            group.expansion_changed.connect(
+                self._handle_pipeline_expansion
+            )
+
             self.pipeline_groups.append(group)
             self.pipeline_content_layout.addWidget(group)
 
         if not universities:
-            empty = QLabel("No active universities have been added yet.")
+            empty = QLabel(
+                "No active universities have been added yet."
+            )
             empty.setObjectName("PipelineEmpty")
             empty.setWordWrap(True)
-            empty.setStyleSheet(
-                "color: #8FA3BA; padding: 12px 5px; font-size: 9pt;"
-            )
+            empty.setStyleSheet("""
+                color: #8FA3BA;
+                padding: 12px 5px;
+                font-size: 9pt;
+            """)
             self.pipeline_content_layout.addWidget(empty)
 
         self.pipeline_content_layout.addStretch(1)
 
+
+
+    def _reset_dashboard_animations(self):
+        # Reset four KPI card counters.
+        for card in self.kpi_cards.values():
+            card.value_label.reset_to_zero()
+
+        # Reset donut chart and its center total.
+        self.donut.reset_animation()
+
+        # Reset all eight status breakdown rows.
+        for row in self.status_rows.values():
+            row.reset_animation()
+
+
+    def showEvent(self, event):
+        """Restart all dashboard animations whenever the page is opened."""
+        super().showEvent(event)
+
+        self._reset_dashboard_animations()
+        self.refresh()
 
     def update_dashboard(self):
         """Compatibility alias used by the main application."""
