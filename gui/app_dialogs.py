@@ -67,26 +67,23 @@ class AppDialogBase(QDialog):
         self.content.addWidget(heading)
         self.content.addWidget(description)
 
+
     def showEvent(self, event):
         super().showEvent(event)
         self.adjustSize()
 
-        parent = self.parentWidget()
-
-        if parent is not None:
-            geometry = parent.frameGeometry()
-            self.move(
-                geometry.center() - self.rect().center()
-            )
-            return
-
+        # Center the dialog on the screen where it is displayed.
         screen = self.screen()
 
-        if screen is not None:
-            geometry = screen.availableGeometry()
-            self.move(
-                geometry.center() - self.rect().center()
-            )
+        if screen is None:
+            return
+
+        geometry = screen.availableGeometry()
+
+        x = geometry.x() + (geometry.width() - self.width()) // 2
+        y = geometry.y() + (geometry.height() - self.height()) // 2
+
+        self.move(x, y)
 
 
 class AppNotificationDialog(AppDialogBase):

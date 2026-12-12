@@ -28,11 +28,12 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from gui.app_dialogs import (
+    AppDialogBase,
     AppNotificationDialog as BulkNotification,
     AppConfirmationDialog as DecisionDialog,
 )
 from services.ollama_client import OllamaClient, OllamaError
-
+from services.gmail_worker import GmailWorker
 
 # =============================================================
 # SHARED STYLING
@@ -160,18 +161,20 @@ def make_panel(title, subtitle=None):
 # =============================================================
 # APP-STYLED DIALOGS
 # =============================================================
-class UniversitySelectionDialog(QDialog):
+class UniversitySelectionDialog(AppDialogBase):
     """Recipient picker opened only after the user clicks Save to Draft."""
 
     def __init__(self, universities, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, width=650)
+
         self.universities = list(universities)
-        self.setWindowTitle("Select Recipient Universities")
-        self.setModal(True)
+
         self.setMinimumSize(590, 570)
         self.resize(650, 620)
+
+        self.content.setContentsMargins(20, 18, 20, 18)
+        self.content.setSpacing(11)
         self.setStyleSheet("""
-            QDialog { background-color: #0E1929; color: #E5EDF8; }
             QLabel { color: #DCE7F5; font-size: 11px; }
             QLineEdit {
                 background-color: #14243A; border: 1px solid #29415D;
@@ -190,9 +193,7 @@ class UniversitySelectionDialog(QDialog):
             QCheckBox { color: #B7C9DE; font-size: 10px; spacing: 6px; }
         """)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(11)
+        root = self.content
 
         title = QLabel("SELECT UNIVERSITIES")
         title.setStyleSheet("color: #F1F6FF; font-size: 16px; font-weight: 900;")
@@ -316,14 +317,16 @@ class UniversitySelectionDialog(QDialog):
         ]
 
 
-class TemplateReviewDialog(QDialog):
+class TemplateReviewDialog(AppDialogBase):
     """Review AI-generalized content and name it before saving the template."""
 
     def __init__(self, subject, body, default_name="Reusable Email Template", allow_rename=True, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Review Reusable Email Template")
-        self.setModal(True)
+        super().__init__(parent, width=680)
+
         self.setMinimumSize(650, 620)
+
+        self.content.setContentsMargins(22, 20, 22, 20)
+        self.content.setSpacing(10)
         self.setStyleSheet("""
             QDialog { background-color: #0E1929; color: #E5EDF8; }
             QLabel { color: #C5D3E4; font-size: 11px; font-weight: 700; }
@@ -339,9 +342,7 @@ class TemplateReviewDialog(QDialog):
             QPushButton#SaveButton { background-color: #147FC0; border-color: #2498D7; color: white; }
         """)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 20)
-        root.setSpacing(10)
+        root = self.content
 
         title = QLabel("REVIEW GENERALIZED TEMPLATE")
         title.setStyleSheet("color: #F4F8FF; font-size: 16px; font-weight: 900;")
@@ -568,6 +569,15 @@ class BulkEmail(QWidget):
         self._storage_failures = []
         self._saved_draft_count = 0
         self._pending_generalization = None
+
+        # Gmail draft synchronization
+        self.gmail_workers = {}
+        self._gmail_worker_info = {}
+        self._gmail_pending_count = 0
+        self._gmail_synced_count = 0
+        self._gmail_failures = []
+        self._generation_worker_finished = False
+        self._generation_finalized = False
 
         self._build_ui()
 
@@ -1611,7 +1621,10 @@ class BulkEmail(QWidget):
             self.generation_worker,
             self.generalization_worker,
         )
-        return any(worker is not None and worker.isRunning() for worker in workers)
+        return (
+            any(worker is not None and worker.isRunning() for worker in workers)
+            or self._gmail_pending_count > 0
+        )
 
     def _start_generation(self, context):
         campaign_name = f"Bulk Email - {datetime.now().strftime('%Y-%m-%d %H-%M-%S')}"
@@ -1630,6 +1643,14 @@ class BulkEmail(QWidget):
         self._saved_draft_count = 0
         self._storage_failures = []
         self._generation_failures = []
+
+        self._gmail_synced_count = 0
+        self._gmail_pending_count = 0
+        self._gmail_failures = []
+        self.gmail_workers = {}
+        self._gmail_worker_info = {}
+        self._generation_worker_finished = False
+        self._generation_finalized = False
 
         self._set_draft_controls_enabled(False)
         self._show_activity_progress(len(context["universities"]), 0)
@@ -1697,7 +1718,14 @@ class BulkEmail(QWidget):
             self.ai_status_label.setText(text)
 
 
+
     def _on_draft_generated(self, university, personalized):
+        """Save locally first, then create the corresponding Gmail draft."""
+        local_draft_id = None
+        university_name = university.get(
+            "university_name", "Unknown university"
+        )
+
         try:
             draft = {
                 "university_id": int(university["id"]),
@@ -1708,7 +1736,7 @@ class BulkEmail(QWidget):
                 "body": str(personalized["body"]).strip(),
             }
 
-            self.database.create_generated_email_draft(
+            local_draft_id = self.database.create_generated_email_draft(
                 campaign_id=int(self.current_campaign_id),
                 draft=draft,
                 generation_method=(
@@ -1716,16 +1744,241 @@ class BulkEmail(QWidget):
                 ),
             )
 
+            if not local_draft_id:
+                raise RuntimeError(
+                    "Database did not return a local draft ID."
+                )
+
             self._saved_draft_count += 1
 
         except Exception as error:
             self._storage_failures.append({
-                "university": university.get(
-                    "university_name",
-                    "Unknown university"
-                ),
-                "error": f"Database save failed: {error}",
+                "university": university_name,
+                "error": f"Local database save failed: {error}",
             })
+            return
+
+        # The local copy is safe. Now synchronize it with Gmail.
+        try:
+            self.database.update_gmail_draft_sync(
+                local_draft_id,
+                "Pending Create",
+            )
+        except Exception as error:
+            self._gmail_failures.append({
+                "university": university_name,
+                "error": (
+                    "Could not update Gmail synchronization status: "
+                    f"{error}"
+                ),
+            })
+
+        arguments = {
+            "to": draft["recipient_email"],
+            "subject": draft["subject"],
+            "body": draft["body"],
+        }
+
+        try:
+            worker = GmailWorker(
+                "create_draft",
+                arguments,
+                self,
+            )
+
+            self.gmail_workers[local_draft_id] = worker
+            self._gmail_worker_info[local_draft_id] = {
+                "university": university_name,
+            }
+            self._gmail_pending_count += 1
+
+            worker.operation_succeeded.connect(
+                lambda operation, result, draft_id=local_draft_id:
+                    self._on_gmail_draft_created(
+                        operation, result, draft_id
+                    )
+            )
+
+            worker.operation_failed.connect(
+                lambda operation, message, draft_id=local_draft_id:
+                    self._on_gmail_draft_failed(
+                        operation, message, draft_id
+                    )
+            )
+
+            worker.finished.connect(
+                lambda draft_id=local_draft_id:
+                    self._on_gmail_worker_finished(draft_id)
+            )
+
+            worker.start()
+
+        except Exception as error:
+            self._gmail_failures.append({
+                "university": university_name,
+                "error": f"Could not start Gmail synchronization: {error}",
+            })
+
+    def _on_gmail_draft_created(self, operation, result, local_draft_id):
+        """Record the Gmail draft ID after Gmail confirms creation."""
+        try:
+            gmail_draft_id = (
+                result.get("id") if isinstance(result, dict) else None
+            )
+
+            if not gmail_draft_id:
+                raise RuntimeError(
+                    "Gmail returned no draft ID. The result was: "
+                    f"{result!r}"
+                )
+
+            self.database.update_gmail_draft_sync(
+                local_draft_id,
+                "Synced",
+                gmail_draft_id=gmail_draft_id,
+            )
+
+            self._gmail_synced_count += 1
+
+        except Exception as error:
+            info = self._gmail_worker_info.get(local_draft_id, {})
+            self._gmail_failures.append({
+                "university": info.get("university", "Unknown university"),
+                "error": (
+                    "Gmail may have created the draft, but its ID could "
+                    f"not be recorded locally: {error}"
+                ),
+            })
+
+        finally:
+            self._gmail_pending_count = max(
+                0, self._gmail_pending_count - 1
+            )
+            self._maybe_finish_generation_workflow()
+
+    def _on_gmail_draft_failed(self, operation, message, local_draft_id):
+        """Preserve the local draft and record Gmail synchronization failure."""
+        info = self._gmail_worker_info.get(local_draft_id, {})
+        university_name = info.get("university", "Unknown university")
+
+        try:
+            self.database.update_gmail_draft_sync(
+                local_draft_id,
+                "Failed",
+                error_message=str(message),
+            )
+        except Exception as database_error:
+            message = (
+                f"{message}. Additionally, the local sync status "
+                f"could not be updated: {database_error}"
+            )
+
+        self._gmail_failures.append({
+            "university": university_name,
+            "error": f"Gmail draft creation failed: {message}",
+        })
+
+        self._gmail_pending_count = max(
+            0, self._gmail_pending_count - 1
+        )
+        self._maybe_finish_generation_workflow()
+
+    def _on_gmail_worker_finished(self, local_draft_id):
+        worker = self.gmail_workers.pop(local_draft_id, None)
+        self._gmail_worker_info.pop(local_draft_id, None)
+
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_generation_completed(self, failures):
+        self._generation_failures = list(failures)
+
+    def _on_generation_worker_finished(self):
+        if self.generation_worker is not None:
+            self.generation_worker.deleteLater()
+            self.generation_worker = None
+
+        self._generation_worker_finished = True
+        self._maybe_finish_generation_workflow()
+
+    def _maybe_finish_generation_workflow(self):
+        """Finalize only after Ollama and every Gmail operation have finished."""
+        if self._generation_finalized:
+            return
+
+        if not self._generation_worker_finished:
+            return
+
+        if self._gmail_pending_count > 0:
+            return
+
+        self._generation_finalized = True
+        self._finish_generation_workflow()
+
+    def _finish_generation_workflow(self):
+        failures = (
+            self._generation_failures
+            + self._storage_failures
+            + self._gmail_failures
+        )
+        context = self._generation_context or {}
+
+        self._set_draft_controls_enabled(True)
+        self._hide_activity_progress()
+        self._update_ai_controls_enabled()
+
+        # Emit only after Gmail synchronization has completed.
+        self.drafts_created.emit(self._saved_draft_count)
+
+        if self._saved_draft_count:
+            outcome = (
+                f"Saved locally: {self._saved_draft_count}\n"
+                f"Successfully synchronized with Gmail: "
+                f"{self._gmail_synced_count}\n"
+                f"Gmail synchronization failures: "
+                f"{len(self._gmail_failures)}\n"
+                f"Other failures: "
+                f"{len(self._generation_failures) + len(self._storage_failures)}"
+            )
+
+            self.notify(
+                "Email Drafts Created"
+                if not failures
+                else "Draft Creation Partially Completed",
+                outcome + (
+                    "\n\n" + self._format_failures(failures)
+                    if failures else ""
+                ),
+                error=False,
+            )
+
+            self._ask_template_follow_up(context)
+
+        else:
+            message = "No email drafts were saved."
+            if failures:
+                message += "\n\n" + self._format_failures(failures)
+
+            self.notify(
+                "Email Draft Creation Failed",
+                message,
+                True,
+            )
+
+        if context.get("source") == "composer":
+            self.composer_status_label.setText(
+                f"Completed: {self._saved_draft_count} local draft(s); "
+                f"{self._gmail_synced_count} synchronized with Gmail."
+            )
+
+        elif context.get("source") == "ai":
+            self.ai_status_label.setText(
+                f"Completed: {self._saved_draft_count} local draft(s); "
+                f"{self._gmail_synced_count} synchronized with Gmail."
+            )
+
+        self._generation_context = None
+
 
 
     def _on_generation_completed(self, failures):
