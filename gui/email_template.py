@@ -31,6 +31,9 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
 )
+from gui.app_dialogs import (
+    AppNotificationDialog as GlassNotificationDialog,
+)
 
 from gui.universities import (
     FormatSelectionDialog,
@@ -368,46 +371,6 @@ class DeleteConfirmationDialog(GlassDialog):
     def _confirm(self):
         self.confirmed = True
         self.accept()
-
-
-class GlassNotificationDialog(GlassDialog):
-    def __init__(
-        self,
-        title,
-        message,
-        notification_type="success",
-        parent=None
-    ):
-        super().__init__(parent)
-
-        layout = self.build_shell(440)
-
-        color = (
-            "#63D7A7"
-            if notification_type == "success"
-            else "#FF8999"
-        )
-
-        self.add_heading(title, message)
-
-        indicator = QFrame()
-        indicator.setFixedHeight(3)
-        indicator.setStyleSheet(
-            f"background-color: {color}; border-radius: 1px;"
-        )
-        layout.addWidget(indicator)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-
-        ok = QPushButton("OK")
-        GlassDialog.style_button(ok, primary=True)
-        set_button_icon(ok, "check", "Close notification")
-        ok.clicked.connect(self.accept)
-
-        buttons.addWidget(ok)
-        layout.addLayout(buttons)
-
 
 # =============================================================
 # CREATE / EDIT DIALOG

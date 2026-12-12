@@ -32,7 +32,10 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QFileDialog,
 )
-
+from gui.app_dialogs import (
+    AppNotificationDialog as GlassNotificationDialog,
+    AppConfirmationDialog as CustomConfirmationDialog,
+)
 from database import STATUSES
 
 # Keep the status palette inside this module; no separate GUI color file is required.
@@ -293,87 +296,6 @@ class GlassDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(confirm)
         self.panel_layout.addLayout(buttons)
-
-
-# =============================================================
-# CUSTOM NOTIFICATION / CONFIRMATION DIALOGS
-# =============================================================
-
-class GlassNotificationDialog(GlassDialog):
-
-    def __init__(
-        self,
-        title,
-        message,
-        notification_type="success",
-        parent=None
-    ):
-        super().__init__(parent, 440)
-
-        color = (
-            "#63D7A7"
-            if notification_type == "success"
-            else "#FF8999"
-        )
-
-        self.add_heading(title, message)
-
-        indicator = QFrame()
-        indicator.setFixedHeight(3)
-        indicator.setStyleSheet(
-            f"background-color: {color}; border-radius: 1px;"
-        )
-        self.panel_layout.addWidget(indicator)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-
-        ok = QPushButton("OK")
-        style_button(ok, primary=True)
-        ok.clicked.connect(self.accept)
-
-        buttons.addWidget(ok)
-        self.panel_layout.addLayout(buttons)
-
-
-class CustomConfirmationDialog(GlassDialog):
-
-    def __init__(
-        self,
-        title,
-        message,
-        confirm_text="Confirm",
-        danger=False,
-        parent=None
-    ):
-        super().__init__(parent, 450)
-
-        self.confirmed = False
-        self.add_heading(title, message)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-
-        cancel = QPushButton("Cancel")
-        style_button(cancel)
-        cancel.clicked.connect(self.reject)
-
-        confirm = QPushButton(confirm_text)
-        style_button(
-            confirm,
-            primary=not danger,
-            danger=danger
-        )
-        confirm.clicked.connect(self._confirm)
-
-        buttons.addWidget(cancel)
-        buttons.addWidget(confirm)
-        self.panel_layout.addLayout(buttons)
-
-    def _confirm(self):
-        self.confirmed = True
-        self.accept()
-
 
 class FormatSelectionDialog(GlassDialog):
 

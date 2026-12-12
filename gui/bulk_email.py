@@ -27,7 +27,10 @@ from PySide6.QtWidgets import (
     QToolButton,
     QSizePolicy,
 )
-
+from gui.app_dialogs import (
+    AppNotificationDialog as BulkNotification,
+    AppConfirmationDialog as DecisionDialog,
+)
 from services.ollama_client import OllamaClient, OllamaError
 
 
@@ -157,85 +160,6 @@ def make_panel(title, subtitle=None):
 # =============================================================
 # APP-STYLED DIALOGS
 # =============================================================
-
-class BulkNotification(QDialog):
-    def __init__(self, title, message, error=False, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setModal(True)
-        self.setMinimumWidth(410)
-        self.setStyleSheet("""
-            QDialog { background-color: #101E30; color: #E5EDF8; border: 1px solid #34516F; }
-            QLabel { color: #DCE7F5; font-size: 11px; }
-            QPushButton {
-                background-color: #147FC0; border: 1px solid #2498D7;
-                border-radius: 7px; padding: 8px 17px; color: white; font-weight: 800;
-            }
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(12)
-
-        heading = QLabel(title)
-        heading.setStyleSheet(
-            "color: #FF8999; font-size: 16px; font-weight: 900;"
-            if error else
-            "color: #63D7A7; font-size: 16px; font-weight: 900;"
-        )
-        message_label = QLabel(message)
-        message_label.setWordWrap(True)
-
-        button = QPushButton("OK")
-        button.clicked.connect(self.accept)
-
-        layout.addWidget(heading)
-        layout.addWidget(message_label)
-        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignRight)
-
-
-class DecisionDialog(QDialog):
-    """A small application-styled yes/no confirmation dialog."""
-
-    def __init__(self, title, message, yes_text="YES", no_text="NO", parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setModal(True)
-        self.setMinimumWidth(430)
-        self.setStyleSheet("""
-            QDialog { background-color: #101E30; color: #E5EDF8; border: 1px solid #34516F; }
-            QLabel { color: #DCE7F5; font-size: 11px; }
-            QPushButton {
-                background-color: #192A40; border: 1px solid #29415D;
-                border-radius: 7px; padding: 8px 15px; color: #EAF2FF; font-weight: 800;
-            }
-            QPushButton#YesButton { background-color: #147FC0; border-color: #2498D7; color: white; }
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(13)
-
-        heading = QLabel(title.upper())
-        heading.setStyleSheet("color: #F1F6FF; font-size: 15px; font-weight: 900;")
-        text = QLabel(message)
-        text.setWordWrap(True)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-        no_button = QPushButton(no_text)
-        yes_button = QPushButton(yes_text)
-        yes_button.setObjectName("YesButton")
-        no_button.clicked.connect(self.reject)
-        yes_button.clicked.connect(self.accept)
-        buttons.addWidget(no_button)
-        buttons.addWidget(yes_button)
-
-        layout.addWidget(heading)
-        layout.addWidget(text)
-        layout.addLayout(buttons)
-
-
 class UniversitySelectionDialog(QDialog):
     """Recipient picker opened only after the user clicks Save to Draft."""
 
@@ -1772,22 +1696,37 @@ class BulkEmail(QWidget):
         else:
             self.ai_status_label.setText(text)
 
+
     def _on_draft_generated(self, university, personalized):
         try:
+            draft = {
+                "university_id": int(university["id"]),
+                "recipient_email": str(
+                    university.get("email", "")
+                ).strip(),
+                "subject": str(personalized["subject"]).strip(),
+                "body": str(personalized["body"]).strip(),
+            }
+
             self.database.create_generated_email_draft(
                 campaign_id=int(self.current_campaign_id),
-                university_id=int(university["id"]),
-                recipient_email=str(university.get("email", "")).strip(),
-                subject=personalized["subject"],
-                body=personalized["body"],
-                generation_method=f"Ollama: {self._generation_context['model']}",
+                draft=draft,
+                generation_method=(
+                    f"Ollama: {self._generation_context['model']}"
+                ),
             )
+
             self._saved_draft_count += 1
+
         except Exception as error:
             self._storage_failures.append({
-                "university": university.get("university_name", "Unknown university"),
+                "university": university.get(
+                    "university_name",
+                    "Unknown university"
+                ),
                 "error": f"Database save failed: {error}",
             })
+
 
     def _on_generation_completed(self, failures):
         self._generation_failures = list(failures)

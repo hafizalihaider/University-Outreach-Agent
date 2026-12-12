@@ -55,10 +55,11 @@ from PySide6.QtWidgets import (
 
 from gui.icons import make_icon
 
-from gui.universities import (
-    FormatSelectionDialog,
-    GlassNotificationDialog,
-    CustomConfirmationDialog,
+from gui.universities import FormatSelectionDialog
+
+from gui.app_dialogs import (
+    AppNotificationDialog as GlassNotificationDialog,
+    AppConfirmationDialog as CustomConfirmationDialog,
 )
 
 from gui.data_transfer import (

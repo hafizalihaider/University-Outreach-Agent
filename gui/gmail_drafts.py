@@ -7,7 +7,7 @@ All Gmail operations execute in background workers.
 """
 
 from __future__ import annotations
-
+from gui.app_dialogs import AppConfirmationDialog
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -761,81 +761,22 @@ class GmailDraftsPage(QWidget):
         if not draft_id:
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Delete Gmail Draft")
-        dialog.setModal(True)
-        dialog.setMinimumWidth(420)
-
-        dialog.setStyleSheet("""
-            QDialog {
-                background-color: #111D2D;
-                color: #E5EDF8;
-                border: 1px solid #29415D;
-                border-radius: 12px;
-            }
-            QLabel {
-                background: transparent;
-                color: #D5E0EE;
-            }
-        """)
-
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(23, 21, 23, 21)
-        layout.setSpacing(15)
-
-        title = self._label(
-            "Delete this draft?",
-            "SectionTitle",
-        )
-        layout.addWidget(title)
-
-        message = QLabel(
-            "This permanently deletes the selected draft from Gmail. "
-            "You cannot undo this action."
-        )
-        message.setWordWrap(True)
-        message.setStyleSheet(
-            "color: #A9BCD3; background: transparent;"
-        )
-        layout.addWidget(message)
-
-        subject = QLabel(
-            str(self.current_draft.get("subject") or "(No subject)")
-        )
-        subject.setWordWrap(True)
-        subject.setStyleSheet("""
-            QLabel {
-                background-color: #192A40;
-                border: 1px solid #29415D;
-                border-radius: 8px;
-                padding: 11px;
-                color: #EAF2FF;
-                font-weight: 700;
-            }
-        """)
-        layout.addWidget(subject)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-
-        cancel_button = self._button(
-            "Cancel",
-            "SecondaryButton",
-        )
-        confirm_button = self._button(
-            "Delete Permanently",
-            "DangerButton",
+        confirmation = AppConfirmationDialog(
+            title="Delete Gmail Draft",
+            message=(
+                "This permanently deletes the selected draft from Gmail. "
+                "You cannot undo this action."
+            ),
+            confirm_text="Delete Permanently",
+            cancel_text="Cancel",
+            danger=True,
+            parent=self,
+            details=str(
+                self.current_draft.get("subject") or "(No subject)"
+            ),
         )
 
-        cancel_button.clicked.connect(dialog.reject)
-        confirm_button.clicked.connect(dialog.accept)
-
-        buttons.addWidget(cancel_button)
-        buttons.addWidget(confirm_button)
-
-        layout.addLayout(buttons)
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if confirmation.exec() != QDialog.DialogCode.Accepted:
             return
 
         self._run_worker(
