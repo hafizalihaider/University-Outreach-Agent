@@ -10,7 +10,7 @@ import base64
 import csv
 import json
 from pathlib import Path
-
+from PySide6.QtGui import QPainter, QPen, QColor
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QWidget,
@@ -55,6 +55,43 @@ TEMPLATE_FIELDS = (
     "updated_at",
 )
 
+class TickCheckBox(QCheckBox):
+    """Checkbox with a manually painted, clearly visible white tick."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        size = 16
+        x = 0
+        y = (self.height() - size) // 2
+
+        checked = self.isChecked()
+
+        painter.setPen(QPen(
+            QColor("#68C9FF" if checked else "#69839D"), 1.2
+        ))
+        painter.setBrush(QColor("#39A9E8" if checked else "#102137"))
+        painter.drawRoundedRect(x, y, size, size, 3, 3)
+
+        if checked:
+            painter.setPen(QPen(QColor("#FFFFFF"), 2.2))
+            painter.drawLine(x + 3, y + 8, x + 6, y + 11)
+            painter.drawLine(x + 6, y + 11, x + 13, y + 4)
+
+        if self.text():
+            painter.setPen(QColor("#B7C9DE"))
+            painter.setFont(self.font())
+            flags = int(
+                Qt.AlignmentFlag.AlignVCenter
+                | Qt.AlignmentFlag.AlignLeft
+            )
+            painter.drawText(
+                24, 0, self.width() - 24, self.height(),
+                flags, self.text()
+            )
+
+        painter.end()
 
 # =============================================================
 # BUTTON ICONS
@@ -1037,17 +1074,6 @@ class EmailTemplatePage(QWidget):
         action_toolbar = QHBoxLayout()
         action_toolbar.setSpacing(8)
 
-        self.edit_button = QPushButton("Edit Selected")
-        set_button_icon(
-            self.edit_button,
-            "edit",
-            "Edit selected template"
-        )
-        self.edit_button.setEnabled(False)
-        self.edit_button.clicked.connect(
-            self.edit_selected
-        )
-
         self.import_button = QPushButton("Import")
         set_button_icon(
             self.import_button,
@@ -1106,9 +1132,6 @@ class EmailTemplatePage(QWidget):
             }
         """)
 
-        action_toolbar.addWidget(
-            self.edit_button
-        )
         action_toolbar.addStretch()
 
         action_toolbar.addWidget(
@@ -1188,10 +1211,16 @@ class EmailTemplatePage(QWidget):
         selection = QHBoxLayout()
         selection.setSpacing(8)
 
-        self.select_all_checkbox = QCheckBox(
-            "Select Page"
+        self.select_all_checkbox = TickCheckBox(
+            "Select All Templates"
         )
-        self.select_all_checkbox.setTristate(True)
+        self.select_all_checkbox.setTristate(False)
+        self.select_all_checkbox.setFixedSize(175, 24)
+        self.select_all_checkbox.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+
+        self._select_page_active = False
 
         self.select_all_checkbox.toggled.connect(
             self._toggle_select_page
@@ -1292,6 +1321,21 @@ class EmailTemplatePage(QWidget):
 
         self.table = QTableWidget(0, 1)
 
+        self.table.setObjectName("TemplateCardTable")
+
+        self.table.setAutoFillBackground(True)
+        self.table.viewport().setAutoFillBackground(True)
+
+        self.table.viewport().setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground,
+            True
+        )
+
+        self.table.viewport().setStyleSheet("""
+            background-color: #121F32;
+            border: none;
+        """)
+
         header = self.table.horizontalHeader()
         header.setVisible(False)
         header.setSectionResizeMode(
@@ -1355,9 +1399,8 @@ class EmailTemplatePage(QWidget):
         pagination = QHBoxLayout()
         pagination.setSpacing(8)
 
-        self.page_info_label = QLabel(
-            "Page 0 of 0"
-        )
+        self.page_info_label = QLabel("Page 0 of 0")
+
         self.page_info_label.setStyleSheet("""
             color: #91A7C0;
             font-size: 10px;
@@ -1579,7 +1622,8 @@ class EmailTemplatePage(QWidget):
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
 
-        checkbox = QCheckBox()
+        checkbox = TickCheckBox()
+        checkbox.setFixedSize(20, 20)
         checkbox.setChecked(
             template_id in self.selected_ids
         )
@@ -1849,23 +1893,43 @@ class EmailTemplatePage(QWidget):
 
         return card
 
+    def _toggle_expanded(self, template_id):
+        """Expand or collapse the selected email template."""
+
+        template_id = int(template_id)
+
+        if self.expanded_id == template_id:
+            self.expanded_id = None
+        else:
+            self.expanded_id = template_id
+
+        self._render_current_page()
     # ---------------------------------------------------------
     # TEMPLATE CARD SELECTION
     # ---------------------------------------------------------
 
-    def _on_card_selection_changed(
-        self,
-        template_id,
-        checked
-    ):
-        """Update persistent selection when a card checkbox changes."""
-
+    def _on_card_selection_changed(self, template_id, checked):
         template_id = int(template_id)
 
         if checked:
             self.selected_ids.add(template_id)
         else:
             self.selected_ids.discard(template_id)
+
+        all_template_ids = {
+            int(item["id"])
+            for item in self.templates
+        }
+
+        # If any template is unchecked, deactivate Select All.
+        if (
+            self._select_page_active
+            and not all(
+                tid in self.selected_ids
+                for tid in all_template_ids
+            )
+        ):
+            self._select_page_active = False
 
         self._update_selection_controls()
 
@@ -1941,8 +2005,13 @@ class EmailTemplatePage(QWidget):
             start:start + self.page_size
         ]
 
+        new_page_ids = [
+            int(template["id"])
+            for template in records
+        ]
+
         self._card_checkboxes.clear()
-        self._current_page_ids = []
+        self._current_page_ids = new_page_ids
 
         self.table.setUpdatesEnabled(False)
         self.table.setRowCount(0)
@@ -1952,10 +2021,6 @@ class EmailTemplatePage(QWidget):
             self.table.insertRow(row)
 
             template_id = int(template["id"])
-
-            self._current_page_ids.append(
-                template_id
-            )
 
             # Store the actual database ID independently of the
             # visible card. This keeps row lookup stable.
@@ -2084,17 +2149,32 @@ class EmailTemplatePage(QWidget):
 
         self._update_selection_controls()
 
-    def _toggle_expanded(self, template_id):
-        """Expand one template and collapse the previously expanded one."""
+    def _toggle_select_page(self, checked):
+        """Select or deselect every saved template across all pages."""
 
-        template_id = int(template_id)
+        all_template_ids = {
+            int(item["id"])
+            for item in self.templates
+        }
 
-        if self.expanded_id == template_id:
-            self.expanded_id = None
+        self._select_page_active = bool(
+            checked and all_template_ids
+        )
+
+        if checked:
+            self.selected_ids.update(all_template_ids)
         else:
-            self.expanded_id = template_id
+            self.selected_ids.difference_update(all_template_ids)
 
-        self._render_current_page()
+        # Update checkboxes currently visible on screen.
+        for template_id, checkbox in self._card_checkboxes.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(
+                template_id in self.selected_ids
+            )
+            checkbox.blockSignals(False)
+
+        self._update_selection_controls()
 
     def next_page(self):
         if (
@@ -2270,25 +2350,34 @@ class EmailTemplatePage(QWidget):
     # SELECTION
     # ---------------------------------------------------------
 
+
     def _toggle_select_page(self, checked):
-        """Select or deselect every card visible on the current page."""
+        """Select or deselect every saved template across all pages."""
 
-        for template_id in self._current_page_ids:
-            if checked:
-                self.selected_ids.add(template_id)
-            else:
-                self.selected_ids.discard(template_id)
+        all_template_ids = {
+            int(item["id"])
+            for item in self.templates
+        }
 
-            checkbox = self._card_checkboxes.get(
-                template_id
+        self._select_page_active = bool(
+            checked and all_template_ids
+        )
+
+        if checked:
+            self.selected_ids.update(all_template_ids)
+        else:
+            self.selected_ids.difference_update(all_template_ids)
+
+        # Synchronize visible template checkboxes.
+        for template_id, checkbox in self._card_checkboxes.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(
+                template_id in self.selected_ids
             )
-
-            if checkbox is not None:
-                checkbox.blockSignals(True)
-                checkbox.setChecked(checked)
-                checkbox.blockSignals(False)
+            checkbox.blockSignals(False)
 
         self._update_selection_controls()
+
 
     def _get_checked_templates(self):
         by_id = {
@@ -2311,38 +2400,33 @@ class EmailTemplatePage(QWidget):
             for item in self.templates
         }
 
-        self.selected_ids.intersection_update(
-            active_ids
-        )
+        self.selected_ids.intersection_update(active_ids)
 
         self.selected_count_label.setText(
             f"{len(self.selected_ids)} selected"
         )
 
-        # Edit Selected operates on exactly one checked template.
-        self.edit_button.setEnabled(
-            len(self.selected_ids) == 1
-        )
-
-        page_ids = set(
-            self._current_page_ids
-        )
-
-        selected_on_page = (
-            page_ids & self.selected_ids
-        )
-
-        if not page_ids or not selected_on_page:
-            state = Qt.CheckState.Unchecked
-
-        elif len(selected_on_page) == len(page_ids):
-            state = Qt.CheckState.Checked
-
-        else:
-            state = Qt.CheckState.PartiallyChecked
+        # The master checkbox remains checked only while
+        # every saved template is selected.
+        if (
+            self._select_page_active
+            and (
+                not active_ids
+                or not active_ids.issubset(self.selected_ids)
+            )
+        ):
+            self._select_page_active = False
 
         self.select_all_checkbox.blockSignals(True)
-        self.select_all_checkbox.setCheckState(state)
+
+        self.select_all_checkbox.setChecked(
+            self._select_page_active
+        )
+
+        self.select_all_checkbox.setEnabled(
+            bool(active_ids)
+        )
+
         self.select_all_checkbox.blockSignals(False)
 
     def _selected_template(self):

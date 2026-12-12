@@ -1,8 +1,8 @@
 from datetime import datetime
 import inspect
 import re
-
-from PySide6.QtCore import Qt, QThread, Signal
+from gui.icons import make_icon
+from PySide6.QtCore import Qt, QThread, Signal, QSize
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget,
@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QStackedWidget,
     QButtonGroup,
+    QToolButton,
+    QSizePolicy,
 )
 
 from services.ollama_client import OllamaClient, OllamaError
@@ -644,11 +646,21 @@ class BulkEmail(QWidget):
         self._pending_generalization = None
 
         self._build_ui()
+
+
+        self.ai_subject_input.textChanged.connect(
+            self._update_ai_controls_enabled
+        )
+        self.ai_body_input.textChanged.connect(
+            self._update_ai_controls_enabled
+        )
+
         self.refresh()
 
     # ---------------------------------------------------------
     # MAIN TWO-PANEL LAYOUT
     # ---------------------------------------------------------
+
 
     def _build_ui(self):
         self.setStyleSheet(INPUT_STYLE + BUTTON_STYLE)
@@ -660,11 +672,14 @@ class BulkEmail(QWidget):
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.scroll_area.setStyleSheet("QScrollArea { background: transparent; }")
 
         content = QWidget()
         content.setStyleSheet("background: transparent;")
+
         outer = QVBoxLayout(content)
         outer.setContentsMargins(0, 0, 4, 8)
         outer.setSpacing(10)
@@ -675,23 +690,42 @@ class BulkEmail(QWidget):
         )
         workspace.setMinimumHeight(650)
 
-        # Shared model selector: every AI action in this workspace uses this model.
+        # ---------------------------------------------------------
+        # AI MODEL SELECTOR
+        # ---------------------------------------------------------
+
         model_header = QHBoxLayout()
+
         model_title = QLabel("AI MODEL")
         model_title.setStyleSheet(LABEL_STYLE)
+
         self.model_combo = QComboBox()
+        self._style_combo_popup(self.model_combo)
         self.model_combo.setMinimumHeight(36)
         self.model_combo.setMinimumWidth(180)
-        self.model_combo.currentTextChanged.connect(self._on_model_selected)
+        self.model_combo.currentTextChanged.connect(
+            self._on_model_selected
+        )
+
         self.refresh_models_button = QPushButton("REFRESH MODELS")
+        self.refresh_models_button.setIcon(
+            make_icon("refresh-cw", "#65CFFF", 16)
+        )
+        self.refresh_models_button.setIconSize(QSize(16, 16))
+        self.refresh_models_button.setMinimumHeight(36)
         self.refresh_models_button.clicked.connect(self.refresh_models)
+
         model_header.addWidget(model_title)
         model_header.addWidget(self.model_combo, 1)
         model_header.addWidget(self.refresh_models_button)
 
-        self.model_status_label = QLabel("Discovering installed Ollama models...")
+        self.model_status_label = QLabel(
+            "Discovering installed Ollama models..."
+        )
         self.model_status_label.setWordWrap(True)
-        self.model_status_label.setStyleSheet("color: #91A8C2; font-size: 9px;")
+        self.model_status_label.setStyleSheet(
+            "color: #91A8C2; font-size: 9px;"
+        )
 
         self.activity_progress = QProgressBar()
         self.activity_progress.setObjectName("AIActivityProgress")
@@ -704,77 +738,195 @@ class BulkEmail(QWidget):
         workspace_layout.addWidget(self.model_status_label)
         workspace_layout.addWidget(self.activity_progress)
 
+        # ---------------------------------------------------------
+        # CREATION METHOD BUTTONS
+        # ---------------------------------------------------------
+
         mode_heading = QLabel("SELECT EMAIL CREATION METHOD")
         mode_heading.setStyleSheet(LABEL_STYLE)
         workspace_layout.addWidget(mode_heading)
 
         mode_row = QHBoxLayout()
-        mode_row.setSpacing(8)
+        mode_row.setSpacing(12)
+
         self.mode_button_group = QButtonGroup(self)
         self.mode_button_group.setExclusive(True)
 
-        self.template_mode_button = QPushButton("SELECT FROM TEMPLATE")
-        self.manual_mode_button = QPushButton("WRITE BY MYSELF")
-        self.ai_mode_button = QPushButton("WRITE BY AI")
-        self.mode_buttons = {
-            "template": self.template_mode_button,
-            "manual": self.manual_mode_button,
-            "ai": self.ai_mode_button,
+        self.template_mode_button = QPushButton()
+        self.manual_mode_button = QPushButton()
+        self.ai_mode_button = QPushButton()
+
+        mode_config = {
+            "template": (
+                self.template_mode_button,
+                "SELECT FROM TEMPLATE",
+                "file-text",
+                "#65CFFF",
+            ),
+            "manual": (
+                self.manual_mode_button,
+                "WRITE BY MYSELF",
+                "pen-line",
+                "#B69AFF",
+            ),
+            "ai": (
+                self.ai_mode_button,
+                "WRITE BY AI",
+                "sparkles",
+                "#63D7A7",
+            ),
         }
-        for mode, button in self.mode_buttons.items():
+
+        self.mode_buttons = {}
+
+        for mode, (button, label, icon_name, icon_color) in mode_config.items():
+            button.setText(label)
+            button.setIcon(make_icon(icon_name, icon_color, 20))
+            button.setIconSize(QSize(20, 20))
             button.setCheckable(True)
-            button.setMinimumHeight(39)
+            button.setMinimumHeight(58)
+            button.setMinimumWidth(0)
+
+            button.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Fixed,
+            )
+
             button.setObjectName("ModeButton")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            button.setStyleSheet("""
+                QPushButton#ModeButton {
+                    text-align: center;
+                    padding: 10px 14px;
+                    background-color: #16263B;
+                    border: 1px solid #2B4563;
+                    border-radius: 9px;
+                    color: #B9C9DB;
+                    font-size: 11px;
+                    font-weight: 800;
+                }
+
+                QPushButton#ModeButton:hover {
+                    background-color: #203B56;
+                    border-color: #4384AC;
+                }
+
+                QPushButton#ModeButton:checked {
+                    background-color: #173B59;
+                    border: 1px solid #55C5FF;
+                    color: #EAF7FF;
+                }
+
+                QPushButton#ModeButton:disabled {
+                    color: #66788E;
+                    background-color: #111D2D;
+                    border-color: #24364B;
+                }
+            """)
+
             self.mode_button_group.addButton(button)
+            self.mode_buttons[mode] = button
             mode_row.addWidget(button, 1)
-        self.template_mode_button.clicked.connect(lambda: self.set_creation_mode("template"))
-        self.manual_mode_button.clicked.connect(lambda: self.set_creation_mode("manual"))
-        self.ai_mode_button.clicked.connect(lambda: self.set_creation_mode("ai"))
+
+        self.template_mode_button.clicked.connect(
+            lambda: self.set_creation_mode("template")
+        )
+        self.manual_mode_button.clicked.connect(
+            lambda: self.set_creation_mode("manual")
+        )
+        self.ai_mode_button.clicked.connect(
+            lambda: self.set_creation_mode("ai")
+        )
+
         self.template_mode_button.setChecked(True)
         workspace_layout.addLayout(mode_row)
+
+        # ---------------------------------------------------------
+        # MODE STACK
+        # ---------------------------------------------------------
 
         self.mode_stack = QStackedWidget()
         self.mode_stack.setMinimumHeight(475)
 
-        # MODE 1 + 2: template and manual composer share the same editor.
+        # ---------------------------------------------------------
+        # TEMPLATE / MANUAL COMPOSER
+        # ---------------------------------------------------------
+
         self.composer_page = QWidget()
+
         composer_layout = QVBoxLayout(self.composer_page)
         composer_layout.setContentsMargins(0, 8, 0, 0)
         composer_layout.setSpacing(9)
 
+        # Template selector
         self.template_selector_widget = QWidget()
-        template_selector_layout = QVBoxLayout(self.template_selector_widget)
+
+        template_selector_layout = QVBoxLayout(
+            self.template_selector_widget
+        )
         template_selector_layout.setContentsMargins(0, 0, 0, 0)
         template_selector_layout.setSpacing(6)
+
         template_label = QLabel("EMAIL TEMPLATE")
         template_label.setStyleSheet(LABEL_STYLE)
+
         template_row = QHBoxLayout()
+
         self.template_combo = QComboBox()
-        self.template_combo.setMinimumHeight(36)
-        self.template_combo.currentIndexChanged.connect(self._on_template_selected)
-        self.refresh_templates_button = QPushButton("REFRESH TEMPLATES")
-        self.refresh_templates_button.clicked.connect(self.load_templates)
+        self._style_combo_popup(self.template_combo)
+        self.template_combo.setMinimumHeight(36)        
+        self.template_combo.currentIndexChanged.connect(
+            self._on_template_selected
+        )
+
+        self.refresh_templates_button = QPushButton(
+            "REFRESH TEMPLATES"
+        )
+        self.refresh_templates_button.setIcon(
+            make_icon("refresh-cw", "#65CFFF", 16)
+        )
+        self.refresh_templates_button.setIconSize(QSize(16, 16))
+        self.refresh_templates_button.setMinimumHeight(36)
+        self.refresh_templates_button.clicked.connect(
+            self.load_templates
+        )
+
         template_row.addWidget(self.template_combo, 1)
         template_row.addWidget(self.refresh_templates_button)
+
         template_selector_layout.addWidget(template_label)
         template_selector_layout.addLayout(template_row)
+
         composer_layout.addWidget(self.template_selector_widget)
 
+        # Subject
         subject_label = QLabel("EMAIL SUBJECT")
         subject_label.setStyleSheet(LABEL_STYLE)
+
         self.subject_input = QLineEdit()
         self.subject_input.setMinimumHeight(37)
-        self.subject_input.setPlaceholderText("Write your email subject...")
+        self.subject_input.setPlaceholderText(
+            "Write your email subject..."
+        )
 
+        # Message
         message_label = QLabel("EMAIL MESSAGE")
         message_label.setStyleSheet(LABEL_STYLE)
+
         self.body_input = QPlainTextEdit()
-        self.body_input.setPlaceholderText("Write your email message here...")
+        self.body_input.setPlaceholderText(
+            "Write your email message here..."
+        )
         self.body_input.setMinimumHeight(260)
         self.body_input.setTabChangesFocus(True)
 
-        self.composer_source_label = QLabel("Source: Select a saved template")
-        self.composer_source_label.setStyleSheet("color: #829AB4; font-size: 9px;")
+        self.composer_source_label = QLabel(
+            "Source: Select a saved template"
+        )
+        self.composer_source_label.setStyleSheet(
+            "color: #829AB4; font-size: 9px;"
+        )
 
         composer_layout.addWidget(subject_label)
         composer_layout.addWidget(self.subject_input)
@@ -782,67 +934,124 @@ class BulkEmail(QWidget):
         composer_layout.addWidget(self.body_input, 1)
         composer_layout.addWidget(self.composer_source_label)
 
-        composer_action_row = QHBoxLayout()
+        # ---------------------------------------------------------
+        # COMPOSER ACTION BUTTONS
+        # ---------------------------------------------------------
+
         self.improve_button = QPushButton("IMPROVE WITH AI")
         self.improve_button.setObjectName("AIButton")
-        self.improve_button.setMinimumHeight(40)
-        self.improve_button.clicked.connect(self.improve_composer_email)
+        self.improve_button.setIcon(
+            make_icon("sparkles", "#65CFFF", 17)
+        )
+        self.improve_button.setIconSize(QSize(17, 17))
+        self.improve_button.setMinimumHeight(42)
+        self.improve_button.clicked.connect(
+            self.improve_composer_email
+        )
+
         self.composer_save_button = QPushButton("SAVE TO DRAFT")
         self.composer_save_button.setObjectName("PrimaryButton")
-        self.composer_save_button.setMinimumHeight(40)
-        self.composer_save_button.clicked.connect(lambda: self.begin_draft_flow("composer"))
-        composer_action_row.addWidget(self.improve_button, 1)
-        composer_action_row.addWidget(self.composer_save_button, 1)
-        composer_layout.addLayout(composer_action_row)
+        self.composer_save_button.setIcon(
+            make_icon("save", "#FFFFFF", 17)
+        )
+        self.composer_save_button.setIconSize(QSize(17, 17))
+        self.composer_save_button.setMinimumHeight(42)
+        self.composer_save_button.clicked.connect(
+            lambda: self.begin_draft_flow("composer")
+        )
 
-        self.composer_status_label = QLabel("Select a template or write your own email.")
+        composer_action_row = QHBoxLayout()
+        composer_action_row.setSpacing(10)
+
+        composer_action_row.addWidget(self.improve_button)
+        composer_action_row.addStretch()
+        composer_action_row.addWidget(self.composer_save_button)
+
+        self.composer_status_label = QLabel(
+            "Select a template or write your own email."
+        )
         self.composer_status_label.setWordWrap(True)
-        self.composer_status_label.setStyleSheet("color: #829AB4; font-size: 9px;")
+        self.composer_status_label.setStyleSheet(
+            "color: #829AB4; font-size: 9px;"
+        )
+
+        composer_layout.addLayout(composer_action_row)
         composer_layout.addWidget(self.composer_status_label)
 
-        # MODE 3: AI instruction -> generated email.
+        # ---------------------------------------------------------
+        # AI EMAIL WRITING PAGE
+        # ---------------------------------------------------------
+
         self.ai_page = QWidget()
+
         ai_layout = QVBoxLayout(self.ai_page)
         ai_layout.setContentsMargins(0, 8, 0, 0)
         ai_layout.setSpacing(9)
 
         prompt_label = QLabel("EMAIL INSTRUCTIONS")
         prompt_label.setStyleSheet(LABEL_STYLE)
+
         self.ai_prompt_input = QPlainTextEdit()
         self.ai_prompt_input.setPlaceholderText(
             "Describe the purpose, recipient, key information, and tone. "
-            "Example: Write a formal inquiry to an international office about undergraduate semester-exchange opportunities."
+            "Example: Write a formal inquiry to an international office "
+            "about undergraduate semester-exchange opportunities."
         )
         self.ai_prompt_input.setMinimumHeight(105)
         self.ai_prompt_input.setMaximumHeight(150)
 
         self.generate_ai_button = QPushButton("GENERATE EMAIL")
         self.generate_ai_button.setObjectName("AIButton")
-        self.generate_ai_button.setMinimumHeight(40)
-        self.generate_ai_button.clicked.connect(self.generate_email_from_prompt)
+        self.generate_ai_button.setIcon(
+            make_icon("wand-sparkles", "#65CFFF", 17)
+        )
+        self.generate_ai_button.setIconSize(QSize(17, 17))
+        self.generate_ai_button.setMinimumHeight(42)
+        self.generate_ai_button.clicked.connect(
+            self.generate_email_from_prompt
+        )
 
-        generated_label = QLabel("GENERATED EMAIL — REVIEW AND EDIT")
+        generated_label = QLabel(
+            "GENERATED EMAIL — REVIEW AND EDIT"
+        )
         generated_label.setStyleSheet(LABEL_STYLE)
+
         self.ai_subject_input = QLineEdit()
-        self.ai_subject_input.setPlaceholderText("Generated email subject appears here...")
+        self.ai_subject_input.setPlaceholderText(
+            "Generated email subject appears here..."
+        )
         self.ai_subject_input.setMinimumHeight(37)
+
         self.ai_body_input = QPlainTextEdit()
-        self.ai_body_input.setPlaceholderText("Generated email message appears here...")
+        self.ai_body_input.setPlaceholderText(
+            "Generated email message appears here..."
+        )
         self.ai_body_input.setMinimumHeight(185)
         self.ai_body_input.setTabChangesFocus(True)
 
-        ai_action_row = QHBoxLayout()
         self.ai_save_button = QPushButton("SAVE TO DRAFT")
         self.ai_save_button.setObjectName("PrimaryButton")
-        self.ai_save_button.setMinimumHeight(40)
+        self.ai_save_button.setIcon(
+            make_icon("save", "#FFFFFF", 17)
+        )
+        self.ai_save_button.setIconSize(QSize(17, 17))
+        self.ai_save_button.setMinimumHeight(42)
         self.ai_save_button.setEnabled(False)
-        self.ai_save_button.clicked.connect(lambda: self.begin_draft_flow("ai"))
+        self.ai_save_button.clicked.connect(
+            lambda: self.begin_draft_flow("ai")
+        )
+
+        ai_action_row = QHBoxLayout()
         ai_action_row.addStretch()
         ai_action_row.addWidget(self.ai_save_button)
 
-        self.ai_status_label = QLabel("Enter instructions to generate an email.")
+        self.ai_status_label = QLabel(
+            "Enter instructions to generate an email."
+        )
         self.ai_status_label.setWordWrap(True)
-        self.ai_status_label.setStyleSheet("color: #829AB4; font-size: 9px;")
+        self.ai_status_label.setStyleSheet(
+            "color: #829AB4; font-size: 9px;"
+        )
 
         ai_layout.addWidget(prompt_label)
         ai_layout.addWidget(self.ai_prompt_input)
@@ -853,41 +1062,46 @@ class BulkEmail(QWidget):
         ai_layout.addLayout(ai_action_row)
         ai_layout.addWidget(self.ai_status_label)
 
+        # ---------------------------------------------------------
+        # FINAL PAGE ASSEMBLY
+        # ---------------------------------------------------------
+
         self.mode_stack.addWidget(self.composer_page)
         self.mode_stack.addWidget(self.ai_page)
+
         workspace_layout.addWidget(self.mode_stack, 1)
 
         outer.addWidget(workspace, 1)
+
         self.scroll_area.setWidget(content)
         page_layout.addWidget(self.scroll_area)
+
         self.setMinimumWidth(0)
 
-        self.setStyleSheet(self.styleSheet() + """
-            QPushButton#ModeButton {
-                background-color: #16263B;
-                border: 1px solid #2B4563;
-                color: #B9C9DB;
+        self.setStyleSheet(
+            self.styleSheet() + """
+            QComboBox QAbstractItemView {
+                background-color: #142B45;
+                color: #E5EDF8;
+                border: 1px solid #3679A6;
+                selection-background-color: #23618B;
+                selection-color: white;
+                outline: none;
+                padding: 4px;
             }
-            QPushButton#ModeButton:checked {
-                background-color: #173B59;
-                border: 1px solid #55C5FF;
-                color: #EAF7FF;
+
+            QComboBox QAbstractItemView::item {
+                min-height: 27px;
+                padding: 5px 9px;
             }
-            QPushButton#ModeButton:disabled {
-                color: #66788E;
-                background-color: #111D2D;
-                border-color: #24364B;
+
+            QComboBox QAbstractItemView::item:hover {
+                background-color: #1C496B;
+                color: white;
             }
-            QProgressBar#AIActivityProgress {
-                background-color: #1A2B40;
-                border: none;
-                border-radius: 2px;
-            }
-            QProgressBar#AIActivityProgress::chunk {
-                background-color: #55C5FF;
-                border-radius: 2px;
-            }
-        """)
+            """
+        )
+
 
     def set_creation_mode(self, mode):
         if mode not in self.mode_buttons:
@@ -1203,27 +1417,47 @@ class BulkEmail(QWidget):
         else:
             self._hide_activity_progress()
 
+
     def _update_ai_controls_enabled(self):
-        selected = self.model_combo.currentText().strip()
-        ready = bool(selected and self._loaded_model_name == selected)
+        selected_model = self.model_combo.currentText().strip()
+
+        model_ready = bool(
+            selected_model
+            and self._loaded_model_name == selected_model
+        )
+
         busy = self._any_workflow_running()
-        enabled = ready and not busy
 
+        enabled = model_ready and not busy
+
+        # Creation method buttons
         if hasattr(self, "mode_buttons"):
-            for mode_button in self.mode_buttons.values():
-                mode_button.setEnabled(not busy)
+            for button in self.mode_buttons.values():
+                button.setEnabled(not busy)
 
+        # AI improvement
         if hasattr(self, "improve_button"):
             self.improve_button.setEnabled(enabled)
+
+        # AI generation
         if hasattr(self, "generate_ai_button"):
             self.generate_ai_button.setEnabled(enabled)
+
+        # Composer save
         if hasattr(self, "composer_save_button"):
-            self.composer_save_button.setEnabled(ready and not busy)
+            self.composer_save_button.setEnabled(enabled)
+
+        # AI-generated email save
         if hasattr(self, "ai_save_button"):
-            has_ai_email = bool(
-                self.ai_subject_input.text().strip() and self.ai_body_input.toPlainText().strip()
+            has_generated_email = bool(
+                self.ai_subject_input.text().strip()
+                and self.ai_body_input.toPlainText().strip()
             )
-            self.ai_save_button.setEnabled(ready and not busy and has_ai_email)
+
+            self.ai_save_button.setEnabled(
+                enabled and has_generated_email
+            )
+
 
     # ---------------------------------------------------------
     # IMPROVE EMAIL IN COMPOSER
@@ -1500,20 +1734,35 @@ class BulkEmail(QWidget):
         self.generation_worker.start()
         self._update_ai_controls_enabled()
 
+
     def _set_draft_controls_enabled(self, enabled):
+        model_name = self.model_combo.currentText().strip()
+
         model_ready = bool(
-            self.model_combo.currentText().strip()
-            and self._loaded_model_name == self.model_combo.currentText().strip()
+            model_name
+            and self._loaded_model_name == model_name
         )
-        self.composer_save_button.setEnabled(enabled and model_ready)
+
+        can_use_ai = enabled and model_ready
+
+        self.composer_save_button.setEnabled(can_use_ai)
         self.ai_save_button.setEnabled(
-            enabled and model_ready
-            and bool(self.ai_subject_input.text().strip() and self.ai_body_input.toPlainText().strip())
+            can_use_ai
+            and bool(
+                self.ai_subject_input.text().strip()
+                and self.ai_body_input.toPlainText().strip()
+            )
         )
-        self.generate_ai_button.setEnabled(enabled and model_ready)
-        self.improve_button.setEnabled(enabled and model_ready)
+
+        self.generate_ai_button.setEnabled(can_use_ai)
+        self.improve_button.setEnabled(can_use_ai)
+
         self.refresh_models_button.setEnabled(enabled)
         self.model_combo.setEnabled(enabled)
+
+        for button in self.mode_buttons.values():
+            button.setEnabled(enabled)
+
 
     def _on_generation_progress(self, current, total, message):
         self._show_activity_progress(total, current)
@@ -1831,3 +2080,40 @@ class BulkEmail(QWidget):
 
     def notify(self, title, message, error=False):
         BulkNotification(title, message, error, self).exec()
+
+    def _style_combo_popup(self, combo):
+        view = combo.view()
+
+        view.setStyleSheet("""
+            QListView {
+                background-color: #142B45;
+                color: #E5EDF8;
+                border: 1px solid #3679A6;
+                outline: none;
+                padding: 4px;
+            }
+
+            QListView::item {
+                background-color: #142B45;
+                color: #E5EDF8;
+                min-height: 30px;
+                padding: 5px 9px;
+                border: none;
+            }
+
+            QListView::item:hover {
+                background-color: #1C496B;
+                color: #FFFFFF;
+            }
+
+            QListView::item:selected {
+                background-color: #23618B;
+                color: #FFFFFF;
+            }
+        """)
+
+        view.setAutoFillBackground(True)
+        view.viewport().setAutoFillBackground(True)
+        view.viewport().setStyleSheet("""
+            background-color: #142B45;
+        """)

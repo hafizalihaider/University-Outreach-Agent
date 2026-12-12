@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -47,6 +47,49 @@ STATUS_COLORS = {
     "Declined": "#FF788B",
 }
 DEFAULT_STATUS_COLOR = "#8294AA"
+
+
+class TickCheckBox(QCheckBox):
+    """Custom checkbox with a consistently visible tick."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        size = 16
+        x = 0
+        y = (self.height() - size) // 2
+
+        checked = self.isChecked()
+
+        painter.setPen(QPen(
+            QColor("#68C9FF" if checked else "#69839D"), 1.2
+        ))
+        painter.setBrush(QColor(
+            "#39A9E8" if checked else "#102137"
+        ))
+        painter.drawRoundedRect(x, y, size, size, 3, 3)
+
+        if checked:
+            painter.setPen(QPen(QColor("#FFFFFF"), 2.2))
+            painter.drawLine(x + 3, y + 8, x + 6, y + 11)
+            painter.drawLine(x + 6, y + 11, x + 13, y + 4)
+
+        if self.text():
+            painter.setPen(QColor("#B7C9DE"))
+            painter.setFont(self.font())
+
+            flags = int(
+                Qt.AlignmentFlag.AlignVCenter
+                | Qt.AlignmentFlag.AlignLeft
+            )
+
+            painter.drawText(
+                24, 0, self.width() - 24, self.height(),
+                flags, self.text()
+            )
+
+        painter.end()
 
 
 try:
@@ -1820,11 +1863,39 @@ class UniversitiesPage(QWidget):
         selection_toolbar.setSpacing(8)
 
         self.selected_count_label = QLabel("0 selected")
-        self.selected_count_label.setStyleSheet(
-            "color: #91A8C2; font-size: 10px;"
+        self.selected_count_label.setStyleSheet("""
+            QLabel {
+                color: #91A8C2;
+                font-size: 10px;
+                background-color: transparent;
+                border: none;
+                padding: 0px;
+            }
+        """)
+
+        
+        self.visible_label = QLabel("Showing 0 records")
+        self.visible_label.setObjectName("TemplateVisibleLabel")
+        self.visible_label.setAutoFillBackground(False)
+        self.visible_label.setStyleSheet("""
+            QLabel#TemplateVisibleLabel {
+                color: #8FA5BF;
+                font-size: 10px;
+                background-color: transparent;
+                border: none;
+                padding: 0px;
+            }
+        """)
+
+        self.select_all_universities_checkbox = TickCheckBox(
+            "Select All Universities"
+        )
+        self.select_all_universities_checkbox.setTristate(False)
+        self.select_all_universities_checkbox.setFixedSize(205, 24)
+        self.select_all_universities_checkbox.setCursor(
+            Qt.CursorShape.PointingHandCursor
         )
 
-        self.select_all_universities_checkbox = QCheckBox("Select All Universities")
         self.select_all_universities_checkbox.setTristate(True)
         self.select_all_universities_checkbox.setTristate(False)
         self.select_all_universities_checkbox.setStyleSheet("""
@@ -1840,12 +1911,8 @@ class UniversitiesPage(QWidget):
         selection_toolbar.addWidget(self.select_all_universities_checkbox)
         selection_toolbar.addWidget(self.selected_count_label)
         selection_toolbar.addStretch()
-
-        self.visible_label = QLabel("Showing 0 records")
-        self.visible_label.setStyleSheet(
-            "color: #8FA5BF; font-size: 10px;"
-        )
         selection_toolbar.addWidget(self.visible_label)
+
 
         panel_layout.addLayout(selection_toolbar)
 
@@ -2084,33 +2151,34 @@ class UniversitiesPage(QWidget):
             /* CUSTOM HORIZONTAL TABLE SCROLLBAR */
 
             QScrollBar:horizontal {
-                background-color: #101E30;
-                height: 12px;
-                margin: 3px 2px;
+                background: transparent;
                 border: none;
-                border-radius: 6px;
+                height: 10px;
+                margin: 2px;
             }
 
             QScrollBar::handle:horizontal {
-                background-color: #3BAEDC;
-                min-width: 45px;
+                background: #385673;
+                border: none;
+                min-width: 25px;
                 border-radius: 5px;
             }
 
             QScrollBar::handle:horizontal:hover {
-                background-color: #65D5FF;
+                background: #4B7194;
             }
 
             QScrollBar::add-line:horizontal,
             QScrollBar::sub-line:horizontal {
                 background: transparent;
-                width: 0px;
                 border: none;
+                width: 0px;
             }
 
             QScrollBar::add-page:horizontal,
             QScrollBar::sub-page:horizontal {
                 background: transparent;
+                border: none;
             }
         """)
 
