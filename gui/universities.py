@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import pypdf
 
 from datetime import datetime
 from pathlib import Path
@@ -35,16 +34,7 @@ from PySide6.QtWidgets import (
 
 from database import STATUSES
 
-
-try:
-    from gui.icons import make_icon
-except ImportError:
-    try:
-        from icons import make_icon
-    except ImportError:
-        make_icon = None
-
-
+# Keep the status palette inside this module; no separate GUI color file is required.
 STATUS_COLORS = {
     "Not Contacted": "#8294AA",
     "Draft Created": "#B69AFF",
@@ -55,10 +45,21 @@ STATUS_COLORS = {
     "Accepted": "#55D6A3",
     "Declined": "#FF788B",
 }
+DEFAULT_STATUS_COLOR = "#8294AA"
+
+
+try:
+    from gui.icons import make_icon
+except ImportError:
+    try:
+        from icons import make_icon
+    except ImportError:
+        make_icon = None
+
 
 ALL_COUNTRIES = "All Countries"
 ALL_STATUSES = "All Statuses"
-TABLE_ROW_HEIGHT = 38
+TABLE_ROW_HEIGHT = 48
 
 EXPORT_FIELDS = [
     "university_name",
@@ -1784,12 +1785,15 @@ class UniversitiesPage(QWidget):
         panel_layout.addLayout(selection_toolbar)
 
         # TABLE
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels([
             "",
             "UNIVERSITY",
             "COUNTRY",
+            "WEBSITE",
             "EMAIL ADDRESS",
+            "HOST UNIVERSITY COURSES",
+            "UET COURSES AFTER RETURN",
             "CURRENT STATUS",
             "DATE ADDED",
             "LAST UPDATED",
@@ -1806,12 +1810,25 @@ class UniversitiesPage(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         header.resizeSection(0, 37)
 
+        # Fixed widths keep both course columns readable and predictable.
+        # The horizontal scrollbar handles narrower application windows.
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(2, 105)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(3, 170)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(4, 175)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(5, 240)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(6, 240)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(7, 125)
+        header.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(8, 125)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(9, 125)
 
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(
@@ -1844,43 +1861,14 @@ class UniversitiesPage(QWidget):
         self.table.itemSelectionChanged.connect(
             self._update_selection_controls
         )
-        self.table.itemSelectionChanged.connect(self._show_selected_details)
         self.table.cellDoubleClicked.connect(
             self._on_row_double_clicked
         )
 
         panel_layout.addWidget(self.table, 1)
 
-        # Compact inline university details; selecting a directory row reveals it.
-        self.details_panel = QFrame()
-        self.details_panel.setObjectName("UniversityDetailsPanel")
-        self.details_panel.setStyleSheet("""
-            QFrame#UniversityDetailsPanel {
-                background: #0D1B2C;
-                border: 1px solid #2A4662;
-                border-radius: 9px;
-            }
-        """)
-        details_layout = QVBoxLayout(self.details_panel)
-        details_layout.setContentsMargins(13, 9, 13, 9)
-        details_layout.setSpacing(6)
-        self.details_title = QLabel("SELECT A UNIVERSITY TO VIEW DETAILS")
-        self.details_title.setStyleSheet("color:#69CEFF;font-size:11px;font-weight:900;background:transparent;")
-        details_layout.addWidget(self.details_title)
-        self.details_general = QLabel("Name  |  Country  |  Website  |  Status  |  Email")
-        self.details_general.setWordWrap(True)
-        self.details_general.setStyleSheet("color:#DCE7F5;font-size:11px;background:transparent;")
-        details_layout.addWidget(self.details_general)
-        self.details_host_courses = QLabel("HOST UNIVERSITY COURSES\nNot provided")
-        self.details_host_courses.setWordWrap(True)
-        self.details_host_courses.setStyleSheet("color:#AFC5DC;font-size:10px;background:transparent;")
-        details_layout.addWidget(self.details_host_courses)
-        self.details_uet_courses = QLabel("UET COURSES AFTER RETURN\nNot provided")
-        self.details_uet_courses.setWordWrap(True)
-        self.details_uet_courses.setStyleSheet("color:#AFC5DC;font-size:10px;background:transparent;")
-        details_layout.addWidget(self.details_uet_courses)
-        self.details_panel.setMaximumHeight(185)
-        panel_layout.addWidget(self.details_panel)
+        # All university fields are displayed in the directory table itself.
+        # No duplicate details panel is shown below the table.
 
         # PAGINATION
         pagination = QHBoxLayout()
@@ -2271,11 +2259,28 @@ class UniversitiesPage(QWidget):
 
             university_id = university.get("id")
 
+            host_courses = str(university.get("host_courses", "") or "").strip()
+            uet_courses = str(university.get("uet_remaining_courses", "") or "").strip()
+            status = str(university.get("current_status", "Not Contacted"))
+
+            # Keep the table compact; the tooltip exposes every course line.
+            host_display = " • ".join(
+                line.strip() for line in host_courses.splitlines()
+                if line.strip()
+            ) or "—"
+            uet_display = " • ".join(
+                line.strip() for line in uet_courses.splitlines()
+                if line.strip()
+            ) or "—"
+
             values = [
                 str(university.get("university_name", "")),
                 str(university.get("country", "")),
+                str(university.get("website", "") or "—"),
                 str(university.get("email", "")),
-                str(university.get("current_status", "Not Contacted")),
+                host_display,
+                uet_display,
+                status,
                 self._format_timestamp(university.get("added_at", "")),
                 self._format_timestamp(university.get("updated_at", "")),
             ]
@@ -2313,16 +2318,22 @@ class UniversitiesPage(QWidget):
                 item.setTextAlignment(
                     Qt.AlignmentFlag.AlignCenter
                 )
-                item.setToolTip(value)
-
-                if column == 4:
+                if column == 5:
+                    item.setToolTip(host_courses or "No host university courses recorded.")
+                    item.setForeground(QColor("#B9D0E7"))
+                elif column == 6:
+                    item.setToolTip(uet_courses or "No UET courses after return recorded.")
+                    item.setForeground(QColor("#B9D0E7"))
+                elif column == 7:
+                    item.setToolTip(value)
                     item.setForeground(
-                        QColor(
-                            STATUS_COLORS.get(value, "#8294AA")
-                        )
+                        QColor(STATUS_COLORS.get(value, DEFAULT_STATUS_COLOR))
                     )
-                elif column in (5, 6):
-                    item.setForeground(QColor("#9FB2C9"))
+                    item.setFont(self._status_font(item.font()))
+                else:
+                    item.setToolTip(value)
+                    if column in (8, 9):
+                        item.setForeground(QColor("#9FB2C9"))
 
                 self.table.setItem(row, column, item)
 
@@ -2551,13 +2562,21 @@ class UniversitiesPage(QWidget):
             added = str(university.get("added_at", ""))
             updated = str(university.get("updated_at", ""))
 
+            host_courses = str(university.get("host_courses", "")).casefold()
+            uet_courses = str(university.get("uet_remaining_courses", "")).casefold()
+
+            website = str(university.get("website", "")).casefold()
+
             values = {
                 1: name.casefold(),
                 2: country.casefold(),
-                3: email.casefold(),
-                4: self._status_sort_key(status),
-                5: added,
-                6: updated,
+                3: website,
+                4: email.casefold(),
+                5: host_courses,
+                6: uet_courses,
+                7: self._status_sort_key(status),
+                8: added,
+                9: updated,
             }
 
             return values.get(
@@ -2569,6 +2588,11 @@ class UniversitiesPage(QWidget):
             key=sort_key,
             reverse=not self.sort_ascending
         )
+
+    @staticmethod
+    def _status_font(font):
+        font.setBold(True)
+        return font
 
     @staticmethod
     def _status_sort_key(status):
@@ -2732,38 +2756,6 @@ class UniversitiesPage(QWidget):
                 return university
 
         return None
-
-    def _show_selected_details(self):
-        university = self._selected_university()
-        if university is None:
-            self.details_title.setText("SELECT A UNIVERSITY TO VIEW DETAILS")
-            self.details_general.setText("Name  |  Country  |  Website  |  Status  |  Email")
-            self.details_host_courses.setText("HOST UNIVERSITY COURSES\nNot provided")
-            self.details_uet_courses.setText("UET COURSES AFTER RETURN\nNot provided")
-            return
-
-        name = str(university.get("university_name", "—"))
-        country = str(university.get("country", "—"))
-        website = str(university.get("website", "") or "Not provided")
-        email = str(university.get("email", "—"))
-        status = str(university.get("current_status", "Not Contacted"))
-        self.details_title.setText(name.upper())
-        self.details_general.setText(
-            f"Country: {country}    |    Website: {website}\n"
-            f"Status: {status}    |    Email: {email}"
-        )
-        host = str(university.get("host_courses", "") or "").strip()
-        uet = str(university.get("uet_remaining_courses", "") or "").strip()
-        self.details_host_courses.setText(
-            "HOST UNIVERSITY COURSES\n" + ("\n".join(
-                f"• {line.strip()}" for line in host.splitlines() if line.strip()
-            ) or "Not provided")
-        )
-        self.details_uet_courses.setText(
-            "UET COURSES AFTER RETURN\n" + ("\n".join(
-                f"• {line.strip()}" for line in uet.splitlines() if line.strip()
-            ) or "Not provided")
-        )
 
     def _on_row_double_clicked(self, row, column):
         if column == 0:

@@ -1,20 +1,36 @@
+from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QVariantAnimation, QEasingCurve, QRectF, QTimer
+from PySide6.QtCore import Qt, QRectF, QVariantAnimation, QEasingCurve, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QFont
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
-    QGridLayout, QTableWidget, QTableWidgetItem,
-    QHeaderView, QProgressBar, QSizePolicy,
+    QWidget,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QToolButton,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QProgressBar,
+    QScrollArea,
+    QSizePolicy,
 )
 
-from gui.icons import IconWidget
+from gui.icons import make_icon
 
 
 STATUS_ORDER = (
-    "Not Contacted", "Draft Created", "Approved", "Sent",
-    "Awaiting Reply", "Replied", "Accepted", "Declined",
+    "Not Contacted",
+    "Draft Created",
+    "Approved",
+    "Sent",
+    "Awaiting Reply",
+    "Replied",
+    "Accepted",
+    "Declined",
 )
 
 STATUS_COLORS = {
@@ -28,237 +44,362 @@ STATUS_COLORS = {
     "Declined": "#FF788B",
 }
 
-ACTIVITY_COLORS = {
-    "CREATED": "#55D6A3",
-    "DELETED": "#FF788B",
-    "ADDED": "#55D6A3",
-    "Sent": "#4DABFF",
-    "Draft Created": "#B69AFF",
-    "Approved": "#55C8FF",
-    "Awaiting Reply": "#F4BD65",
-    "Replied": "#65C7D9",
-    "Accepted": "#55D6A3",
-    "Declined": "#FF788B",
+KPI_COLORS = {
+    "Universities": "#66C7F4",
+    "Drafts Created": "#B69AFF",
+    "Emails Sent": "#4DABFF",
+    "Responses": "#55D6A3",
 }
 
+# These are university-stage counts, not lifetime email-event counts.
+SENT_STAGES = {
+    "Sent",
+    "Awaiting Reply",
+    "Replied",
+    "Accepted",
+    "Declined",
+}
+RESPONSE_STAGES = {"Replied", "Accepted", "Declined"}
 
-class DashboardHeader(QFrame):
-    """Single shared header used by every application page."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+class DashboardHeader(QWidget):
+    """Shared, full-width page header used by MainWindow."""
 
+    def __init__(self):
+        super().__init__()
         self.setObjectName("DashboardHeader")
-        self.setMinimumHeight(118)
-        self.setMaximumHeight(128)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMinimumHeight(126)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Fixed,
         )
 
-        self.light_visible = True
-        self._build_ui()
-
-        self.header_timer = QTimer(self)
-        self.header_timer.setInterval(500)
-        self.header_timer.timeout.connect(self._update_header)
-        self.header_timer.start()
-
-        self.update_clock()
-
-    def _build_ui(self):
         root = QHBoxLayout(self)
-        root.setContentsMargins(18, 12, 18, 12)
-        root.setSpacing(13)
+        root.setContentsMargins(22, 17, 22, 17)
+        root.setSpacing(24)
 
-        icon_frame = QFrame()
-        icon_frame.setFixedSize(54, 54)
-        icon_frame.setStyleSheet("""
-            QFrame {
-                background-color: #173B59;
-                border: 1px solid #2A6389;
-                border-radius: 14px;
-            }
-        """)
+        text_column = QVBoxLayout()
+        text_column.setSpacing(5)
 
-        icon_layout = QVBoxLayout(icon_frame)
-        icon_layout.setContentsMargins(0, 0, 0, 0)
-        icon_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_layout.addWidget(
-            IconWidget("outreach", "#69D3FF", 30),
-            0,
-            Qt.AlignmentFlag.AlignCenter,
+        self.eyebrow = QLabel("UNIVERSITY OUTREACH")
+        self.eyebrow.setObjectName("HeaderEyebrow")
+
+        self.title_label = QLabel("Dashboard")
+        self.title_label.setObjectName("HeaderTitle")
+
+        self.subtitle_label = QLabel(
+            "Overview of university outreach activity."
         )
+        self.subtitle_label.setObjectName("HeaderSubtitle")
+        self.subtitle_label.setWordWrap(True)
 
-        text_layout = QVBoxLayout()
-        text_layout.setSpacing(4)
+        text_column.addWidget(self.eyebrow)
+        text_column.addWidget(self.title_label)
+        text_column.addWidget(self.subtitle_label)
+        root.addLayout(text_column, 1)
 
-        self.eyebrow = QLabel("UNIVERSITY OUTREACH COMMAND CENTER")
-        self.eyebrow.setStyleSheet("""
-            color: #67CFFF;
-            background: transparent;
-            border: none;
-            padding: 0;
-            font-size: 9px;
-            font-weight: 800;
-            letter-spacing: 1.6px;
-        """)
-
-        self.title = QLabel("Dashboard Overview")
-        self.title.setStyleSheet("""
-            color: #F5F8FF;
-            background: transparent;
-            border: none;
-            padding: 0;
-            font-size: 23px;
-            font-weight: 800;
-        """)
-
-        self.subtitle = QLabel(
-            "Monitor institutional outreach, email activity, "
-            "and application outcomes."
-        )
-        self.subtitle.setWordWrap(True)
-        self.subtitle.setStyleSheet("""
-            color: #A4B8D0;
-            background: transparent;
-            border: none;
-            padding: 0;
-            font-size: 12px;
-        """)
-
-        text_layout.addWidget(self.eyebrow)
-        text_layout.addWidget(self.title)
-        text_layout.addWidget(self.subtitle)
-
-        root.addWidget(icon_frame, 0, Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(text_layout, 1)
-
-        right_layout = QVBoxLayout()
-        right_layout.setSpacing(8)
-        right_layout.setAlignment(Qt.AlignmentFlag.AlignRight)
+        right_column = QVBoxLayout()
+        right_column.setSpacing(7)
+        right_column.setAlignment(Qt.AlignmentFlag.AlignRight)
 
         self.date_label = QLabel()
+        self.date_label.setObjectName("HeaderDate")
         self.date_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.date_label.setStyleSheet("""
-            color: #E7F1FF;
-            background: transparent;
-            border: none;
-            padding: 0;
-            font-size: 12px;
-            font-weight: 700;
-        """)
 
         self.time_label = QLabel()
+        self.time_label.setObjectName("HeaderTime")
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.time_label.setStyleSheet("""
-            color: #8FA9C5;
-            background: transparent;
-            border: none;
-            padding: 0;
-            font-size: 11px;
-        """)
 
-        self.system_panel = QFrame()
-        self.system_panel.setObjectName("SystemStatusPanel")
-        self.system_panel.setFixedHeight(31)
-        self.system_panel.setStyleSheet("""
-            QFrame#SystemStatusPanel {
-                background-color: #16372F;
-                border: 1px solid #28634F;
-                border-radius: 8px;
-            }
-        """)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 2, 0, 0)
+        status_row.setSpacing(7)
+        status_row.setAlignment(Qt.AlignmentFlag.AlignRight)
 
-        system_layout = QHBoxLayout(self.system_panel)
-        system_layout.setContentsMargins(11, 5, 11, 5)
-        system_layout.setSpacing(7)
+        self.status_dot = QLabel("●")
+        self.status_dot.setObjectName("SystemStatusDot")
+        status_text = QLabel("SYSTEM ONLINE")
+        status_text.setObjectName("SystemStatusText")
+        status_row.addWidget(self.status_dot)
+        status_row.addWidget(status_text)
 
-        self.system_dot = QLabel("●")
-        self.system_dot.setObjectName("SystemStatusDot")
-        self.system_dot.setStyleSheet("""
-            QLabel#SystemStatusDot {
-                color: #55D6A3;
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-                font-size: 10px;
-            }
-        """)
+        right_column.addWidget(self.date_label)
+        right_column.addWidget(self.time_label)
+        right_column.addLayout(status_row)
+        root.addLayout(right_column, 0)
 
-        self.system_text = QLabel("SYSTEM ONLINE")
-        self.system_text.setObjectName("SystemStatusText")
-        self.system_text.setStyleSheet("""
-            QLabel#SystemStatusText {
-                color: #79E0B5;
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-                font-size: 9px;
-                font-weight: 800;
-                letter-spacing: 1px;
-            }
-        """)
+        self._status_dot_visible = True
+        self._status_blink_timer = QTimer(self)
+        self._status_blink_timer.setInterval(650)
+        self._status_blink_timer.timeout.connect(self._blink_status_dot)
+        self._status_blink_timer.start()
 
-        system_layout.addWidget(self.system_dot)
-        system_layout.addWidget(self.system_text)
-
-        right_layout.addWidget(self.date_label)
-        right_layout.addWidget(self.time_label)
-        right_layout.addWidget(
-            self.system_panel,
-            0,
-            Qt.AlignmentFlag.AlignRight,
-        )
-
-        root.addLayout(right_layout)
-
-    def set_page_info(self, title, subtitle, eyebrow=None):
-        self.title.setText(title)
-        self.subtitle.setText(subtitle)
-
-        if eyebrow is not None:
-            self.eyebrow.setText(eyebrow)
-
-    def _update_header(self):
-        self.light_visible = not self.light_visible
-        color = "#55D6A3" if self.light_visible else "#245B49"
-
-        self.system_dot.setStyleSheet(f"""
-            QLabel#SystemStatusDot {{
-                color: {color};
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-                font-size: 10px;
-            }}
-        """)
-
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(1000)
+        self._clock_timer.timeout.connect(self.update_clock)
         self.update_clock()
+        self._clock_timer.start()
+
+        self.setStyleSheet("""
+            QWidget#DashboardHeader {
+                background: #111D2B;
+                border: 1px solid #26384D;
+                border-radius: 12px;
+            }
+            QLabel#HeaderEyebrow {
+                background: transparent;
+                color: #70CFFF;
+                font-size: 9pt;
+                font-weight: 700;
+                letter-spacing: 1.4px;
+                border: none;
+            }
+            QLabel#HeaderTitle {
+                background: transparent;
+                color: #F0F5FC;
+                font-size: 25pt;
+                font-weight: 800;
+                border: none;
+            }
+            QLabel#HeaderSubtitle {
+                background: transparent;
+                color: #91A3B9;
+                font-size: 10pt;
+                border: none;
+            }
+            QLabel#HeaderDate {
+                background: transparent;
+                color: #DCE7F4;
+                font-size: 9pt;
+                font-weight: 600;
+                border: none;
+            }
+            QLabel#HeaderTime {
+                background: transparent;
+                color: #70CFFF;
+                font-size: 12pt;
+                font-weight: 700;
+                border: none;
+            }
+            QLabel#SystemStatusDot {
+                background: transparent;
+                color: #55D6A3;
+                font-size: 9pt;
+                border: none;
+            }
+            QLabel#SystemStatusText {
+                background: transparent;
+                color: #83E0B9;
+                font-size: 8pt;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+                border: none;
+            }
+        """)
 
     def update_clock(self):
         now = datetime.now().astimezone()
         self.date_label.setText(now.strftime("%A, %d %B %Y"))
         self.time_label.setText(now.strftime("%I:%M:%S %p"))
 
+    def _blink_status_dot(self):
+        self._status_dot_visible = not self._status_dot_visible
+        color = "#55D6A3" if self._status_dot_visible else "#285B4B"
+        self.status_dot.setStyleSheet(f"color: {color}; border: none;")
 
-class DonutChart(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setMinimumSize(190, 190)
-        self.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding,
+    def set_page_info(self, title, subtitle, eyebrow):
+        self.title_label.setText(title)
+        self.subtitle_label.setText(subtitle)
+        self.eyebrow.setText(eyebrow)
+
+
+class AnimatedNumber(QLabel):
+    """A numeric label that animates from its previous value to its new value."""
+
+    def __init__(self, value=0, parent=None):
+        super().__init__(str(value), parent)
+        self._value = int(value)
+        self._animation = None
+        self.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        self.values = []
-        self.total = 0
 
-    def set_data(self, values):
-        self.values = values
-        self.total = sum(value for _, value, _ in values)
+    def set_animated_value(self, target):
+        target = max(0, int(target))
+        if self._animation is not None:
+            self._animation.stop()
+
+        start = self._value
+        animation = QVariantAnimation(self)
+        animation.setStartValue(start)
+        animation.setEndValue(target)
+        animation.setDuration(650)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.valueChanged.connect(self._update_value)
+        animation.finished.connect(
+            lambda target_value=target: self._finish_value(target_value)
+        )
+        self._animation = animation
+        animation.start()
+
+    def _update_value(self, value):
+        self._value = int(value)
+        self.setText(f"{self._value:,}")
+
+    def _finish_value(self, value):
+        self._value = int(value)
+        self.setText(f"{self._value:,}")
+
+
+class KpiCard(QFrame):
+    """Distinct KPI tile with an accent rail, descriptor, and animated value."""
+
+    def __init__(self, title, icon_name, accent, descriptor):
+        super().__init__()
+        self.setObjectName("KpiCard")
+        self.setMinimumHeight(122)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        accent_rail = QFrame()
+        accent_rail.setFixedHeight(3)
+        accent_rail.setStyleSheet(f"background: {accent}; border: none;")
+        outer.addWidget(accent_rail)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(17, 12, 18, 12)
+        row.setSpacing(10)
+        row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        icon = QLabel()
+        icon.setFixedSize(30, 30)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setPixmap(make_icon(icon_name, accent, 27).pixmap(27, 27))
+        icon.setStyleSheet("background: transparent; border: none; padding: 0;")
+
+        text_column = QVBoxLayout()
+        text_column.setContentsMargins(0, 0, 0, 0)
+        text_column.setSpacing(4)
+        heading = QLabel(title)
+        heading.setObjectName("KpiHeading")
+        heading.setWordWrap(True)
+        detail = QLabel(descriptor)
+        detail.setObjectName("KpiDescriptor")
+        detail.setWordWrap(True)
+        text_column.addWidget(heading)
+        text_column.addWidget(detail)
+
+        self.value_label = AnimatedNumber(0)
+        self.value_label.setObjectName("KpiValue")
+        self.value_label.setMinimumWidth(58)
+        self.value_label.setStyleSheet(
+            f"color: {accent}; background: transparent; border: none;"
+        )
+
+        row.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addLayout(text_column, 1)
+        row.addWidget(
+            self.value_label, 0,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        outer.addLayout(row, 1)
+
+        self.setStyleSheet("""
+            QFrame#KpiCard {
+                background: #172334;
+                border: 1px solid #26384D;
+                border-radius: 12px;
+            }
+            QLabel#KpiHeading {
+                color: #F1F5FC;
+                font-family: "Segoe UI";
+                font-size: 14pt;
+                font-weight: 800;
+                background: transparent;
+                border: none;
+                padding: 0;
+            }
+            QLabel#KpiDescriptor {
+                color: #91A3B9;
+                font-family: "Segoe UI";
+                font-size: 8pt;
+                background: transparent;
+                border: none;
+                padding: 0;
+            }
+            QLabel#KpiValue {
+                color: #F2F6FC;
+                font-family: "Segoe UI";
+                font-size: 27pt;
+                font-weight: 800;
+                background: transparent;
+                border: none;
+                padding: 0;
+            }
+        """)
+
+    def set_value(self, value):
+        self.value_label.set_animated_value(value)
+
+
+class StatusDonut(QWidget):
+    """Custom-painted segmented donut chart."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.counts = {status: 0 for status in STATUS_ORDER}
+        self.total = 0
+        self.reveal = 1.0
+        self.display_total = 0
+        self.setFixedSize(176, 176)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed,
+        )
+        self._animation = None
+        self._total_animation = None
+
+    def set_data(self, counts):
+        self.counts = {
+            status: max(0, int(counts.get(status, 0)))
+            for status in STATUS_ORDER
+        }
+        self.total = sum(self.counts.values())
+        self.reveal = 0.0
+
+        if self._total_animation is not None:
+            self._total_animation.stop()
+        total_animation = QVariantAnimation(self)
+        total_animation.setStartValue(self.display_total)
+        total_animation.setEndValue(self.total)
+        total_animation.setDuration(750)
+        total_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        total_animation.valueChanged.connect(self._set_display_total)
+        self._total_animation = total_animation
+        total_animation.start()
+
+        if self._animation is not None:
+            self._animation.stop()
+
+        animation = QVariantAnimation(self)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.setDuration(850)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.valueChanged.connect(self._set_reveal)
+        self._animation = animation
+        animation.start()
+        self.update()
+
+    def _set_reveal(self, value):
+        self.reveal = float(value)
+        self.update()
+
+    def _set_display_total(self, value):
+        self.display_total = int(value)
         self.update()
 
     def paintEvent(self, event):
@@ -273,602 +414,533 @@ class DonutChart(QWidget):
             side,
         )
 
-        painter.setPen(QPen(QColor("#263A52"), 17))
+        base_pen = QPen(QColor("#29394D"), 17)
+        base_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter.setPen(base_pen)
         painter.drawArc(rect, 0, 360 * 16)
 
         if self.total > 0:
-            start_angle = 90 * 16
-
-            for _, value, color in self.values:
-                if value <= 0:
+            start_angle = 90.0
+            gap_degrees = 2.2
+            for status in STATUS_ORDER:
+                count = self.counts.get(status, 0)
+                if count <= 0:
                     continue
 
-                span_angle = int((value / self.total) * 360 * 16)
-                pen = QPen(QColor(color), 17)
+                full_span = (count / self.total) * 360.0
+                visible_span = max(0.0, full_span - gap_degrees)
+                visible_span *= self.reveal
+
+                pen = QPen(QColor(STATUS_COLORS[status]), 17)
                 pen.setCapStyle(Qt.PenCapStyle.FlatCap)
                 painter.setPen(pen)
-                painter.drawArc(rect, start_angle, -span_angle)
-                start_angle -= span_angle
+                painter.drawArc(
+                    rect,
+                    int(start_angle * 16),
+                    -int(visible_span * 16),
+                )
+                start_angle -= full_span
 
-        painter.setPen(QColor("#F5F8FF"))
-        painter.setFont(QFont("Segoe UI", 23, QFont.Weight.Bold))
+        painter.setPen(QColor("#F0F5FC"))
+        font = QFont("Segoe UI", 23, QFont.Weight.Bold)
+        painter.setFont(font)
         painter.drawText(
-            QRectF(
-                rect.left(),
-                rect.top() + 3,
-                rect.width(),
-                rect.height() - 6,
-            ),
+            self.rect().adjusted(0, -4, 0, -4),
             Qt.AlignmentFlag.AlignCenter,
-            f"{self.total:,}",
+            f"{self.display_total:,}",
         )
 
-        painter.setPen(QColor("#8FA5BF"))
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(QColor("#91A5BC"))
+        small_font = QFont("Segoe UI", 8)
+        painter.setFont(small_font)
         painter.drawText(
-            QRectF(
-                rect.left(),
-                rect.center().y() + 25,
-                rect.width(),
-                22,
-            ),
-            Qt.AlignmentFlag.AlignHCenter,
+            self.rect().adjusted(0, 37, 0, 0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
             "UNIVERSITIES",
         )
+        painter.end()
 
 
-class MetricCard(QFrame):
-    def __init__(self, title, key, icon_name, accent, icon_background):
+class StatusRow(QWidget):
+    def __init__(self, status):
         super().__init__()
+        self.status = status
 
-        self.setObjectName("MetricCard")
-        self.setMinimumHeight(92)
-        self.setMaximumHeight(108)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 1, 0, 1)
+        layout.setSpacing(5)
 
-        self.current_value = 0
-        self.animation = None
+        top = QHBoxLayout()
+        top.setSpacing(8)
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(15, 12, 15, 12)
-        layout.setSpacing(12)
+        self.name_label = QLabel(status)
+        self.name_label.setObjectName("StatusName")
 
-        icon_frame = QFrame()
-        icon_frame.setObjectName("MetricIcon")
-        icon_frame.setFixedSize(46, 46)
-        icon_frame.setStyleSheet(
-            f"background-color: {icon_background};"
+        self.count_label = AnimatedNumber(0)
+        self.count_label.setObjectName("StatusCount")
+        self.count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.count_label.setMinimumWidth(28)
+        self.count_label.setStyleSheet(
+            "color: #EDF3FA; background: transparent; border: none; font-size: 9pt; font-weight: 700;"
         )
 
-        icon_layout = QVBoxLayout(icon_frame)
-        icon_layout.setContentsMargins(0, 0, 0, 0)
-        icon_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_layout.addWidget(
-            IconWidget(icon_name, accent, 25),
-            0,
-            Qt.AlignmentFlag.AlignCenter,
-        )
+        top.addWidget(self.name_label, 1)
+        top.addWidget(self.count_label)
 
-        title_label = QLabel(title)
-        title_label.setObjectName("MetricTitle")
-        title_label.setWordWrap(True)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(7)
+        self.bar.setStyleSheet(f"""
+            QProgressBar {{
+                background: #26374A;
+                border: none;
+                border-radius: 3px;
+            }}
+            QProgressBar::chunk {{
+                background: {STATUS_COLORS[status]};
+                border-radius: 3px;
+            }}
+        """)
 
-        self.value_label = QLabel("0")
-        self.value_label.setObjectName("MetricValue")
-        self.value_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.value_label.setStyleSheet(
-            f"color: {accent}; font-size: 29px; font-weight: 800;"
-        )
-        self.value_label.setMinimumWidth(48)
+        layout.addLayout(top)
+        layout.addWidget(self.bar)
 
-        layout.addWidget(icon_frame)
-        layout.addWidget(title_label, 1)
-        layout.addWidget(self.value_label, 0, Qt.AlignmentFlag.AlignRight)
+        self._animation = None
+        self.setStyleSheet("""
+            QLabel#StatusName {
+                color: #B8C7D9;
+                font-size: 9pt;
+            }
+            QLabel#StatusCount {
+                color: #EDF3FA;
+                font-size: 9pt;
+                font-weight: 700;
+            }
+        """)
 
-    def update_value(self, target_value, animate=True):
-        target_value = int(target_value)
+    def set_data(self, count, fraction):
+        self.count_label.set_animated_value(count)
+        target = max(0, min(1000, int(fraction * 1000)))
 
-        if self.animation is not None:
-            self.animation.stop()
-            self.animation = None
+        if self._animation is not None:
+            self._animation.stop()
 
-        if not animate:
-            self.current_value = target_value
-            self.value_label.setText(f"{target_value:,}")
-            return
+        animation = QVariantAnimation(self)
+        animation.setStartValue(self.bar.value())
+        animation.setEndValue(target)
+        animation.setDuration(700)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.valueChanged.connect(self.bar.setValue)
+        self._animation = animation
+        animation.start()
 
-        start_value = self.current_value
-        if start_value == target_value:
-            return
 
-        self.animation = QVariantAnimation(self)
-        self.animation.setStartValue(start_value)
-        self.animation.setEndValue(target_value)
-        self.animation.setDuration(1000)
-        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.animation.valueChanged.connect(self._update_animated_number)
-        self.animation.finished.connect(self._finish_animation)
-        self.animation.start()
+class PipelineGroup(QWidget):
+    """Flat expandable status row; university details are plain text, not cards."""
 
-    def _update_animated_number(self, value):
-        self.value_label.setText(f"{int(value):,}")
+    def __init__(self, status, universities):
+        super().__init__()
+        self.status = status
+        self.setObjectName("PipelineGroup")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("background: transparent; border: none;")
 
-    def _finish_animation(self):
-        if self.animation is None:
-            return
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(3)
 
-        self.current_value = int(self.animation.endValue())
-        self.value_label.setText(f"{self.current_value:,}")
-        self.animation = None
+        header = QWidget()
+        header.setStyleSheet("background: transparent; border: none;")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(0, 3, 0, 3)
+        header_layout.setSpacing(9)
+
+        self.toggle = QToolButton()
+        self.toggle.setObjectName("PipelineToggle")
+        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.toggle.setText(status)
+        self.toggle.setCheckable(True)
+        self.toggle.setChecked(False)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle.setStyleSheet(f"""
+            QToolButton#PipelineToggle {{
+                color: {STATUS_COLORS[status]};
+                background: transparent;
+                border: none;
+                text-align: left;
+                font-size: 10pt;
+                font-weight: 650;
+                padding: 5px 0;
+            }}
+            QToolButton#PipelineToggle:hover {{ color: #F0F5FC; }}
+        """)
+
+        count = AnimatedNumber(0)
+        count.setObjectName("PipelineCount")
+        count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        count.setMinimumWidth(28)
+        count.setStyleSheet("color: #EAF1F9; background: transparent; border: none; font-size: 9pt; font-weight: 700;")
+        count.set_animated_value(len(universities))
+
+        header_layout.addWidget(self.toggle, 1)
+        header_layout.addWidget(count, 0)
+        outer.addWidget(header)
+
+        self.children_panel = QWidget()
+        self.children_panel.setStyleSheet("background: transparent; border: none;")
+        child_layout = QVBoxLayout(self.children_panel)
+        child_layout.setContentsMargins(28, 2, 4, 7)
+        child_layout.setSpacing(7)
+
+        for university in universities:
+            name = str(university.get("university_name") or "Unnamed university").strip()
+            country = str(university.get("country") or "Country not specified").strip()
+
+            entry = QWidget()
+            entry.setStyleSheet("background: transparent; border: none;")
+            entry_layout = QVBoxLayout(entry)
+            entry_layout.setContentsMargins(0, 0, 0, 0)
+            entry_layout.setSpacing(1)
+
+            name_label = QLabel(name)
+            name_label.setWordWrap(True)
+            name_label.setStyleSheet("color: #E6EEF8; background: transparent; border: none; font-size: 9pt; font-weight: 600; padding: 0;")
+
+            country_label = QLabel(country)
+            country_label.setWordWrap(True)
+            country_label.setStyleSheet("color: #8297AF; background: transparent; border: none; font-size: 8pt; padding: 0;")
+
+            entry_layout.addWidget(name_label)
+            entry_layout.addWidget(country_label)
+            child_layout.addWidget(entry)
+
+        if not universities:
+            empty = QLabel("No universities in this status.")
+            empty.setStyleSheet("color: #8297AF; background: transparent; border: none; font-size: 8.5pt; padding: 3px 0;")
+            child_layout.addWidget(empty)
+
+        self.children_panel.setVisible(False)
+        outer.addWidget(self.children_panel)
+        self.toggle.toggled.connect(self._toggle_children)
+
+    def _toggle_children(self, checked):
+        self.toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
+        self.children_panel.setVisible(checked)
 
 
 class Dashboard(QWidget):
+    """Live dashboard backed by the application's SQLite database."""
+
     def __init__(self, database):
         super().__init__()
-
         self.database = database
-        self.metrics = {}
-        self.status_labels = {}
-        self.status_bars = {}
+        self.kpi_cards = {}
+        self.status_rows = {}
+        self.pipeline_groups = []
 
-        self.build_ui()
+        self._build_ui()
         self.refresh()
 
-    def build_ui(self):
+    def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 12, 0, 0)
-        root.setSpacing(19)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(17)
 
-        cards_layout = QGridLayout()
-        cards_layout.setSpacing(15)
+        # Four approved KPI cards.
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(13)
 
-        card_definitions = [
-            (
-                "TOTAL UNIVERSITIES",
-                "total_universities",
-                "university",
-                "#F0F5FF",
-                "#23364F",
-            ),
-            (
-                "DRAFTS CREATED",
-                "drafts_created",
-                "mail",
-                "#B69AFF",
-                "#30284B",
-            ),
-            (
-                "ACCEPTED",
-                "accepted",
-                "check",
-                "#55D6A3",
-                "#1D403B",
-            ),
-            (
-                "DECLINED",
-                "declined",
-                "cross",
-                "#FF788B",
-                "#482B3A",
-            ),
-        ]
-
-        for index, definition in enumerate(card_definitions):
-            card = MetricCard(*definition)
-            self.metrics[definition[1]] = card
-            cards_layout.addWidget(card, 0, index)
-
-        root.addLayout(cards_layout)
-
-        content = QHBoxLayout()
-        content.setSpacing(16)
-        content.addWidget(self._build_status_panel(), 1)
-        content.addWidget(self._build_activity_panel(), 2)
-        root.addLayout(content, 1)
-
-    def _build_status_panel(self):
-        panel = QFrame()
-        panel.setObjectName("Panel")
-        panel.setMinimumWidth(340)
-
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(21, 20, 21, 19)
-        layout.setSpacing(10)
-
-        title = QLabel("Application Status")
-        title.setObjectName("SectionTitle")
-
-        description = QLabel(
-            "Distribution of your university outreach pipeline."
+        card_specs = (
+            ("Universities", "university", "Institutions in your directory"),
+            ("Drafts Created", "mail", "Generated email drafts"),
+            ("Emails Sent", "send", "Universities in the sent pipeline"),
+            ("Responses", "check", "Replies, acceptances and declines"),
         )
-        description.setObjectName("SectionDescription")
-        description.setWordWrap(True)
 
-        layout.addWidget(title)
-        layout.addWidget(description)
+        for title, icon_name, descriptor in card_specs:
+            card = KpiCard(title, icon_name, KPI_COLORS[title], descriptor)
+            self.kpi_cards[title] = card
+            kpi_row.addWidget(card, 1)
 
-        chart_container = QHBoxLayout()
-        chart_container.setContentsMargins(0, 5, 0, 2)
+        root.addLayout(kpi_row)
 
-        self.donut_chart = DonutChart()
-        chart_container.addWidget(self.donut_chart, 1)
-        layout.addLayout(chart_container, 1)
+        # Main dashboard panels.
+        panels_row = QHBoxLayout()
+        panels_row.setSpacing(15)
 
-        separator = QFrame()
-        separator.setFixedHeight(1)
-        separator.setStyleSheet("background-color: #263A52;")
-        layout.addWidget(separator)
+        status_panel = QFrame()
+        status_panel.setObjectName("DashboardPanel")
+        status_panel.setMinimumWidth(0)
+        status_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        status_layout = QVBoxLayout(status_panel)
+        status_layout.setContentsMargins(19, 17, 19, 18)
+        status_layout.setSpacing(14)
+
+        status_heading = QHBoxLayout()
+        status_heading.setSpacing(10)
+        status_icon = QLabel()
+        status_icon.setFixedSize(25, 25)
+        status_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_icon.setPixmap(make_icon("dashboard", "#70CFFF", 23).pixmap(23, 23))
+        status_title = QLabel("Application Status")
+        status_title.setObjectName("PanelTitle")
+        status_heading.addWidget(status_icon)
+        status_heading.addWidget(status_title)
+        status_heading.addStretch(1)
+
+        status_subtitle = QLabel(
+            "Distribution of active universities across the outreach pipeline."
+        )
+        status_subtitle.setObjectName("PanelSubtitle")
+        status_subtitle.setWordWrap(True)
+
+        status_layout.addLayout(status_heading)
+        status_layout.addWidget(status_subtitle)
+
+        status_content = QHBoxLayout()
+        status_content.setSpacing(12)
+
+        self.donut = StatusDonut()
+        status_content.addWidget(
+            self.donut,
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+
+        rows_column = QVBoxLayout()
+        rows_column.setSpacing(8)
 
         for status in STATUS_ORDER:
-            row_widget = QWidget()
-            row_widget.setStyleSheet("background: transparent;")
+            row = StatusRow(status)
+            self.status_rows[status] = row
+            rows_column.addWidget(row)
 
-            row = QVBoxLayout(row_widget)
-            row.setContentsMargins(0, 4, 0, 4)
-            row.setSpacing(5)
+        rows_column.addStretch(1)
+        status_content.addLayout(rows_column, 1)
+        status_layout.addLayout(status_content, 1)
 
-            top = QHBoxLayout()
-            color = STATUS_COLORS[status]
+        pipeline_panel = QFrame()
+        pipeline_panel.setObjectName("DashboardPanel")
+        pipeline_panel.setMinimumWidth(0)
+        pipeline_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
-            dot = QLabel("●")
-            dot.setStyleSheet(
-                f"color: {color}; font-size: 11px; background: transparent;"
-            )
+        pipeline_layout = QVBoxLayout(pipeline_panel)
+        pipeline_layout.setContentsMargins(19, 17, 19, 18)
+        pipeline_layout.setSpacing(7)
 
-            name = QLabel(status)
-            name.setObjectName("StatusName")
+        pipeline_heading = QHBoxLayout()
+        pipeline_heading.setSpacing(10)
+        pipeline_icon = QLabel()
+        pipeline_icon.setFixedSize(25, 25)
+        pipeline_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pipeline_icon.setPixmap(make_icon("history", "#70CFFF", 23).pixmap(23, 23))
+        pipeline_title = QLabel("University Pipeline")
+        pipeline_title.setObjectName("PanelTitle")
+        pipeline_heading.addWidget(pipeline_icon)
+        pipeline_heading.addWidget(pipeline_title)
+        pipeline_heading.addStretch(1)
 
-            count = QLabel("0")
-            count.setObjectName("StatusCount")
-            count.setAlignment(Qt.AlignmentFlag.AlignRight)
+        pipeline_subtitle = QLabel(
+            "Expand a status to inspect its universities."
+        )
+        pipeline_subtitle.setObjectName("PanelSubtitle")
+        pipeline_subtitle.setWordWrap(True)
 
-            top.addWidget(dot)
-            top.addWidget(name, 1)
-            top.addWidget(count)
+        pipeline_layout.addLayout(pipeline_heading)
+        pipeline_layout.addWidget(pipeline_subtitle)
 
-            bar = QProgressBar()
-            bar.setRange(0, 100)
-            bar.setValue(0)
-            bar.setTextVisible(False)
-            bar.setFixedHeight(6)
-            bar.setStyleSheet(f"""
-                QProgressBar {{
-                    background-color: #26364A;
-                    border: none;
-                    border-radius: 3px;
-                }}
-                QProgressBar::chunk {{
-                    background-color: {color};
-                    border-radius: 3px;
-                }}
-            """)
+        self.pipeline_scroll = QScrollArea()
+        self.pipeline_scroll.setObjectName("PipelineScroll")
+        self.pipeline_scroll.setWidgetResizable(True)
+        self.pipeline_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.pipeline_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
 
-            row.addLayout(top)
-            row.addWidget(bar)
-            layout.addWidget(row_widget)
+        self.pipeline_content = QWidget()
+        self.pipeline_content_layout = QVBoxLayout(self.pipeline_content)
+        self.pipeline_content_layout.setContentsMargins(0, 5, 2, 3)
+        self.pipeline_content_layout.setSpacing(8)
+        self.pipeline_scroll.setWidget(self.pipeline_content)
 
-            self.status_labels[status] = count
-            self.status_bars[status] = bar
+        pipeline_layout.addWidget(self.pipeline_scroll, 1)
 
-        return panel
+        panels_row.addWidget(status_panel, 1)
+        panels_row.addWidget(pipeline_panel, 1)
+        root.addLayout(panels_row, 1)
 
-    def _build_activity_panel(self):
-        panel = QFrame()
-        panel.setObjectName("Panel")
-
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(21, 20, 21, 18)
-        layout.setSpacing(12)
-
-        heading = QHBoxLayout()
-
-        title = QLabel("Recent Activity")
-        title.setObjectName("SectionTitle")
-
-        latest = QLabel("LATEST UPDATES")
-        latest.setStyleSheet("""
-            color: #68CFFF;
-            background-color: #173650;
-            border-radius: 7px;
-            padding: 6px 9px;
-            font-size: 9px;
-            font-weight: 800;
-            letter-spacing: 1px;
+        self.setStyleSheet("""
+            QWidget {
+                color: #EAF1F9;
+                font-family: "Segoe UI";
+            }
+            QLabel {
+                background: transparent;
+                border: none;
+            }
+            QFrame#DashboardPanel {
+                background: #111D2B;
+                border: 1px solid #26384D;
+                border-radius: 14px;
+            }
+            QLabel#PanelTitle {
+                color: #F0F5FC;
+                font-size: 17pt;
+                font-weight: 800;
+                background: transparent;
+                border: none;
+                padding: 0;
+            }
+            QLabel#PanelSubtitle {
+                color: #8FA3BA;
+                font-size: 9pt;
+            }
+            QScrollArea#PipelineScroll {
+                background: transparent;
+                border: none;
+            }
+            QScrollArea#PipelineScroll QWidget {
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: #111D2B;
+                width: 7px;
+                margin: 2px;
+                border: none;
+            }
+            QScrollBar::handle:vertical {
+                background: #40546B;
+                min-height: 24px;
+                border-radius: 3px;
+            }
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {
+                height: 0;
+            }
         """)
 
-        heading.addWidget(title)
-        heading.addStretch()
-        heading.addWidget(latest)
+    def _get_draft_count(self):
+        # The database API does not currently expose a total-drafts method.
+        # Query the existing table through the database's own connection
+        # context manager; no schema or data is modified.
+        with self.database.connect() as connection:
+            row = connection.execute("""
+                SELECT COUNT(*) AS total
+                FROM generated_email_drafts
+            """).fetchone()
+            return int(row["total"] if row else 0)
 
-        description = QLabel(
-            "Chronological record of university outreach activities."
+    def _get_dashboard_data(self):
+        statistics = self.database.get_dashboard_statistics()
+        universities = self.database.get_universities()
+
+        status_counts = {
+            status: int(statistics.get("status_counts", {}).get(status, 0))
+            for status in STATUS_ORDER
+        }
+
+        total = int(statistics.get("total_universities", len(universities)))
+        drafts = self._get_draft_count()
+
+        sent_universities = sum(
+            status_counts[status] for status in SENT_STAGES
         )
-        description.setObjectName("SectionDescription")
-
-        layout.addLayout(heading)
-        layout.addWidget(description)
-
-        self.activity_table = QTableWidget(0, 5)
-        self.activity_table.setHorizontalHeaderLabels([
-            "UNIVERSITY",
-            "COUNTRY",
-            "EMAIL",
-            "ACTIVITY",
-            "DATE & TIME",
-        ])
-
-        header = self.activity_table.horizontalHeader()
-        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.setSectionsMovable(False)
-        header.setMinimumSectionSize(90)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents
+        response_universities = sum(
+            status_counts[status] for status in RESPONSE_STAGES
         )
 
-        self.activity_table.setSortingEnabled(False)
-        self.activity_table.setWordWrap(False)
-        self.activity_table.verticalHeader().setVisible(False)
-        self.activity_table.setShowGrid(False)
-        self.activity_table.setAlternatingRowColors(True)
-        self.activity_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers
-        )
-        self.activity_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
-        )
-        self.activity_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.activity_table.setFrameShape(QFrame.Shape.NoFrame)
-        self.activity_table.setMinimumHeight(400)
-
-        layout.addWidget(self.activity_table, 1)
-        return panel
-
-    @staticmethod
-    def _activity_timestamp_sort_key(event):
-        """
-        Convert each event's own timestamp to a numeric sorting key.
-
-        Newest timestamps receive the highest values and appear first.
-        """
-        event_data = dict(event)
-        timestamp = event_data.get("event_timestamp")
-
-        if not timestamp:
-            return float("-inf")
-
-        try:
-            parsed = datetime.fromisoformat(
-                str(timestamp).replace("Z", "+00:00")
-            )
-
-            if parsed.tzinfo is None:
-                parsed = parsed.astimezone()
-
-            return parsed.timestamp()
-
-        except (TypeError, ValueError, OverflowError):
-            return float("-inf")
-
-    @staticmethod
-    def _format_activity_timestamp(timestamp):
-        if not timestamp:
-            return "—"
-
-        try:
-            parsed = datetime.fromisoformat(
-                str(timestamp).replace("Z", "+00:00")
-            )
-
-            if parsed.tzinfo:
-                parsed = parsed.astimezone()
-
-            return parsed.strftime("%d %b %Y, %I:%M:%S %p")
-
-        except (TypeError, ValueError, OverflowError):
-            return str(timestamp)
-
-    @staticmethod
-    def _get_activity_label(event_data, university_data):
-        """
-        Determine the label for one specific event.
-
-        An archive event is DELETED, but earlier events retain
-        their own activity labels.
-        """
-        event_type = str(event_data.get("event_type") or "").strip()
-
-        normalized_event = event_type.lower()
-
-        if normalized_event in {
-            "university archived",
-            "university deleted",
-            "deleted",
-        }:
-            return "DELETED"
-
-        if normalized_event in {
-            "university added",
-            "university created",
-            "created",
-        }:
-            return "CREATED"
-
-        if normalized_event == "added":
-            return "ADDED"
-
-        event_status = (
-            event_data.get("status")
-            or event_data.get("new_status")
-            or event_data.get("to_status")
-            or event_data.get("current_status")
-        )
-
-        if event_status:
-            return str(event_status)
-
-        if event_type in STATUS_ORDER:
-            return event_type
-
-        current_status = university_data.get("current_status")
-
-        if current_status:
-            return str(current_status)
-
-        return event_type or "—"
-
-    def _populate_activity_table(self):
-        # Each activity is sorted using its own event timestamp.
-        history = self.database.get_activity_history()
-
-        history = sorted(
-            history,
-            key=self._activity_timestamp_sort_key,
-            reverse=True,
-        )
-
-        self.activity_table.setRowCount(0)
-
-        university_cache = {}
-
-        for event in history[:15]:
-            event_data = dict(event)
-            university_id = event_data.get("university_id")
-
-            if university_id is not None:
-                try:
-                    normalized_id = int(university_id)
-                except (TypeError, ValueError):
-                    normalized_id = None
-            else:
-                normalized_id = None
-
-            if normalized_id is not None:
-                if normalized_id not in university_cache:
-                    record = self.database.get_university(normalized_id)
-
-                    university_cache[normalized_id] = (
-                        dict(record) if record is not None else {}
-                    )
-
-                university_data = university_cache[normalized_id]
-            else:
-                university_data = {}
-
-            university_name = (
-                event_data.get("university_name")
-                or university_data.get("university_name")
-                or "Unknown university"
-            )
-
-            country = (
-                event_data.get("country")
-                or university_data.get("country")
-                or "—"
-            )
-
-            email = (
-                event_data.get("email")
-                or university_data.get("email")
-                or "—"
-            )
-
-            activity = self._get_activity_label(
-                event_data,
-                university_data,
-            )
-
-            timestamp = event_data.get("event_timestamp")
-            timestamp_text = self._format_activity_timestamp(timestamp)
-
-            values = [
-                university_name,
-                country,
-                email,
-                activity,
-                timestamp_text,
-            ]
-
-            row = self.activity_table.rowCount()
-            self.activity_table.insertRow(row)
-
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-
-                item.setFlags(
-                    item.flags() & ~Qt.ItemFlag.ItemIsEditable
-                )
-
-                item.setToolTip(str(value))
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-                if column == 3:
-                    color = ACTIVITY_COLORS.get(activity)
-
-                    if color is None:
-                        color = STATUS_COLORS.get(activity)
-
-                    if color:
-                        foreground = QColor(color)
-                        background = QColor(color)
-                        background.setAlpha(35)
-
-                        item.setForeground(foreground)
-                        item.setBackground(background)
-
-                        item.setFont(
-                            QFont("Segoe UI", 9, QFont.Weight.Bold)
-                        )
-
-                self.activity_table.setItem(row, column, item)
-
-            self.activity_table.setRowHeight(row, 50)
+        return {
+            "total": total,
+            "drafts": drafts,
+            "sent": sent_universities,
+            "responses": response_universities,
+            "status_counts": status_counts,
+            "universities": universities,
+        }
 
     def refresh(self):
-        statistics = self.database.get_dashboard_statistics()
+        """Reload all dashboard values from SQLite."""
+        try:
+            data = self._get_dashboard_data()
+        except Exception as error:
+            # Keep the UI usable if a database read fails; do not display
+            # fabricated values or silently replace them with sample data.
+            print(f"Dashboard refresh failed: {error}")
+            return
 
-        for key, card in self.metrics.items():
-            card.update_value(
-                statistics.get(key, 0),
-                animate=True,
-            )
+        self.kpi_cards["Universities"].set_value(data["total"])
+        self.kpi_cards["Drafts Created"].set_value(data["drafts"])
+        self.kpi_cards["Emails Sent"].set_value(data["sent"])
+        self.kpi_cards["Responses"].set_value(data["responses"])
 
-        status_counts = statistics.get("status_counts", {})
+        counts = data["status_counts"]
+        total = sum(counts.values())
 
-        total = sum(
-            int(status_counts.get(status, 0))
-            for status in STATUS_ORDER
+        self.donut.set_data(counts)
+
+        for status, row in self.status_rows.items():
+            fraction = counts[status] / total if total else 0.0
+            row.set_data(counts[status], fraction)
+
+        self._refresh_pipeline(data["universities"], counts)
+
+    def _refresh_pipeline(self, universities, status_counts):
+        self.pipeline_groups.clear()
+        while self.pipeline_content_layout.count():
+            item = self.pipeline_content_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        grouped = defaultdict(list)
+        for university in universities:
+            status = university.get("current_status")
+            if status in STATUS_ORDER:
+                grouped[status].append(university)
+
+        # Descending university count; STATUS_ORDER breaks ties consistently.
+        ordered_statuses = sorted(
+            STATUS_ORDER,
+            key=lambda status: (
+                -len(grouped.get(status, [])),
+                STATUS_ORDER.index(status),
+            ),
         )
 
-        chart_values = []
-
-        for status in STATUS_ORDER:
-            count = int(status_counts.get(status, 0))
-
-            self.status_labels[status].setText(f"{count:,}")
-
-            percentage = (
-                round((count / total) * 100)
-                if total
-                else 0
+        for status in ordered_statuses:
+            records = sorted(
+                grouped.get(status, []),
+                key=lambda record: (
+                    str(record.get("university_name") or "").casefold(),
+                    int(record.get("id") or 0),
+                ),
             )
+            group = PipelineGroup(status, records)
+            self.pipeline_groups.append(group)
+            self.pipeline_content_layout.addWidget(group)
 
-            self.status_bars[status].setValue(percentage)
+        if not universities:
+            empty = QLabel("No active universities have been added yet.")
+            empty.setObjectName("PipelineEmpty")
+            empty.setWordWrap(True)
+            empty.setStyleSheet(
+                "color: #8FA3BA; padding: 12px 5px; font-size: 9pt;"
+            )
+            self.pipeline_content_layout.addWidget(empty)
 
-            chart_values.append((
-                status,
-                count,
-                STATUS_COLORS[status],
-            ))
+        self.pipeline_content_layout.addStretch(1)
 
-        self.donut_chart.set_data(chart_values)
 
-        self._populate_activity_table()
+    def update_dashboard(self):
+        """Compatibility alias used by the main application."""
+        self.refresh()
