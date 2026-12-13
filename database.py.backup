@@ -1,0 +1,584 @@
+
+"""
+Safe database.py upgrader.
+
+Run from the University Outreach Agent project root:
+
+    python upgrade_database.py
+
+Creates source and database backups before modifying anything.
+"""
+
+from pathlib import Path
+import py_compile
+import shutil
+import sqlite3
+import sys
+
+
+ROOT = Path(__file__).resolve().parent
+TARGET = ROOT / "database.py"
+DB_PATH = ROOT / "data" / "outreach.db"
+
+if not TARGET.exists():
+    raise FileNotFoundError(f"database.py not found: {TARGET}")
+
+source = TARGET.read_text(encoding="utf-8")
+original = source
+
+
+def replace_once(old, new, label):
+    global source
+
+    count = source.count(old)
+    if count != 1:
+        raise RuntimeError(
+            f"{label}: expected exactly one match, found {count}. "
+            "No source changes have been written."
+        )
+
+    source = source.replace(old, new, 1)
+
+
+# ---------------------------------------------------------
+# 1. Remove university-level Approved
+# ---------------------------------------------------------
+
+replace_once(
+'''STATUSES = (
+    "Not Contacted",
+    "Draft Created",
+    "Approved",
+    "Sent",
+    "Awaiting Reply",
+    "Replied",
+    "Accepted",
+    "Declined",
+)''',
+'''STATUSES = (
+    "Not Contacted",
+    "Draft Created",
+    "Sent",
+    "Awaiting Reply",
+    "Replied",
+    "Accepted",
+    "Declined",
+)''',
+"University status tuple"
+)
+
+
+# ---------------------------------------------------------
+# 2. Remove Approved from Gmail-confirmed send transitions
+# ---------------------------------------------------------
+
+replace_once(
+'''            update_status = previous_status in {
+                "Not Contacted",
+                "Draft Created",
+                "Approved",
+            }''',
+'''            update_status = previous_status in {
+                "Not Contacted",
+                "Draft Created",
+            }''',
+"Sent transition eligibility"
+)
+
+replace_once(
+'''                      AND current_status IN (
+                          'Not Contacted',
+                          'Draft Created',
+                          'Approved'
+                      )''',
+'''                      AND current_status IN (
+                          'Not Contacted',
+                          'Draft Created'
+                      )''',
+"Sent transition SQL"
+)
+
+
+# ---------------------------------------------------------
+# 3. Remove university-level Approved from dashboard output
+# ---------------------------------------------------------
+
+replace_once(
+'''            return {
+                "total_universities": total,
+                "drafts_created": status_counts["Draft Created"],
+                "approved": status_counts["Approved"],
+                "sent": status_counts["Sent"],
+                "accepted": status_counts["Accepted"],
+                "declined": status_counts["Declined"],
+                "status_counts": status_counts
+            }''',
+'''            return {
+                "total_universities": total,
+                "drafts_created": status_counts["Draft Created"],
+                "sent": status_counts["Sent"],
+                "accepted": status_counts["Accepted"],
+                "declined": status_counts["Declined"],
+                "status_counts": status_counts
+            }''',
+"Dashboard university statistics"
+)
+
+
+# ---------------------------------------------------------
+# 4. Add conservative incoming Gmail decision handling
+# ---------------------------------------------------------
+
+anchor = '''    # ---------------------------------------------------------
+    # STATUS MANAGEMENT
+    # ---------------------------------------------------------
+'''
+
+method = '''    # ---------------------------------------------------------
+    # INCOMING GMAIL CLASSIFICATION -> UNIVERSITY STATUS
+    # ---------------------------------------------------------
+
+    def apply_incoming_gmail_decision(
+        self,
+        university_id,
+        category,
+        gmail_message_id,
+        explicit_decision=False
+    ):
+        """
+        Apply an incoming Gmail classification to one university.
+
+        The classifier is not allowed to establish that an email was sent.
+        This method only handles incoming-response evidence.
+
+        Acceptance/rejection requires an explicit decision from the
+        classifier's conservative phrase gate.
+
+        Existing Accepted/Declined statuses are never overwritten.
+        """
+
+        category = str(category or "").strip().lower()
+        gmail_message_id = str(gmail_message_id or "").strip()
+
+        if not gmail_message_id:
+            raise ValueError("Gmail message ID is required.")
+
+        accepted_categories = {
+            "acceptance",
+            "accepted",
+            "admission",
+        }
+
+        rejected_categories = {
+            "rejection",
+            "rejected",
+            "decline",
+            "declined",
+        }
+
+        if category in accepted_categories:
+            if not explicit_decision:
+                target_status = "Replied"
+            else:
+                target_status = "Accepted"
+
+        elif category in rejected_categories:
+            if not explicit_decision:
+                target_status = "Replied"
+            else:
+                target_status = "Declined"
+
+        else:
+            target_status = "Replied"
+
+        timestamp = local_timestamp()
+
+        with self.connect() as connection:
+            university = connection.execute("""
+                SELECT university_name, current_status
+                FROM universities
+                WHERE id = ?
+                  AND archived_at IS NULL
+            """, (university_id,)).fetchone()
+
+            if university is None:
+                return {
+                    "success": False,
+                    "reason": "University does not exist or is archived."
+                }
+
+            # Do not create duplicate activity for the same message.
+            duplicate = connection.execute("""
+                SELECT id
+                FROM activity_history
+                WHERE university_id = ?
+                  AND gmail_message_id = ?
+                  AND event_type = 'Incoming Email Classified'
+            """, (
+                university_id,
+                gmail_message_id
+            )).fetchone()
+
+            if duplicate:
+                return {
+                    "success": True,
+                    "duplicate": True,
+                    "status": university["current_status"]
+                }
+
+            previous_status = university["current_status"]
+
+            # An incoming response is not proof that an outreach email
+            # was sent. Do not infer a sent state from classification.
+            eligible_statuses = {
+                "Sent",
+                "Awaiting Reply",
+                "Replied",
+            }
+
+            if previous_status in {"Accepted", "Declined"}:
+                # A final decision is preserved unless the same message
+                # explicitly establishes the same final decision.
+                new_status = previous_status
+
+            elif previous_status not in eligible_statuses:
+                new_status = previous_status
+
+            elif previous_status == "Replied":
+                # Replied may advance to a clear final decision.
+                if target_status in {"Accepted", "Declined"}:
+                    new_status = target_status
+                else:
+                    new_status = "Replied"
+
+            else:
+                new_status = target_status
+
+            if new_status != previous_status:
+                connection.execute("""
+                    UPDATE universities
+                    SET current_status = ?,
+                        last_reply_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                      AND archived_at IS NULL
+                """, (
+                    new_status,
+                    timestamp,
+                    timestamp,
+                    university_id
+                ))
+            else:
+                connection.execute("""
+                    UPDATE universities
+                    SET last_reply_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                      AND archived_at IS NULL
+                """, (
+                    timestamp,
+                    timestamp,
+                    university_id
+                ))
+
+            description = (
+                f"Incoming Gmail message classified as "
+                f"{category or 'unclassified'}. "
+                f"Gmail message ID: {gmail_message_id}. "
+            )
+
+            if new_status != previous_status:
+                description += (
+                    f"University status changed from "
+                    f"{previous_status} to {new_status}."
+                )
+            else:
+                description += (
+                    f"University status preserved as {previous_status}."
+                )
+
+            self._record_event(
+                connection,
+                university_id,
+                "Incoming Email Classified",
+                previous_status,
+                new_status,
+                description,
+                gmail_message_id
+            )
+
+            return {
+                "success": True,
+                "duplicate": False,
+                "university_id": university_id,
+                "previous_status": previous_status,
+                "status": new_status,
+                "status_updated": new_status != previous_status
+            }
+
+'''
+
+replace_once(
+    anchor,
+    method + anchor,
+    "Incoming Gmail decision method"
+)
+
+
+# ---------------------------------------------------------
+# 5. Add database schema migration method
+# ---------------------------------------------------------
+
+migration_anchor = '''    @staticmethod
+    def _ensure_column(connection, table, column, definition):
+'''
+
+migration_method = '''    def _migrate_university_status_constraint(self):
+        """
+        Rebuild the universities table to remove the obsolete
+        university-level Approved status constraint.
+
+        Existing Approved university records are conservatively reset
+        to Not Contacted. No Gmail draft or sent evidence is inferred
+        from the old Approved label.
+
+        Dependent records retain their university IDs.
+        """
+
+        if not self.database_path.exists():
+            return
+
+        connection = sqlite3.connect(
+            self.database_path,
+            timeout=30,
+            isolation_level=None
+        )
+
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+
+            schema_row = connection.execute("""
+                SELECT sql
+                FROM sqlite_master
+                WHERE type = 'table'
+                  AND name = 'universities'
+            """).fetchone()
+
+            if not schema_row or not schema_row[0]:
+                return
+
+            schema_sql = schema_row[0]
+
+            # Already migrated.
+            if "'Approved'" not in schema_sql and '"Approved"' not in schema_sql:
+                return
+
+            connection.execute("BEGIN IMMEDIATE")
+
+            connection.execute("""
+                CREATE TABLE universities_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    university_name TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    current_status TEXT NOT NULL DEFAULT 'Not Contacted',
+                    added_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    gmail_thread_id TEXT,
+                    gmail_message_id TEXT,
+                    last_reply_at TEXT,
+                    notes TEXT,
+                    archived_at TEXT,
+                    website TEXT,
+                    host_courses TEXT,
+                    uet_remaining_courses TEXT,
+                    tuition_fees TEXT,
+                    CHECK (
+                        current_status IN (
+                            'Not Contacted',
+                            'Draft Created',
+                            'Sent',
+                            'Awaiting Reply',
+                            'Replied',
+                            'Accepted',
+                            'Declined'
+                        )
+                    )
+                )
+            """)
+
+            connection.execute("""
+                INSERT INTO universities_new (
+                    id,
+                    university_name,
+                    country,
+                    email,
+                    current_status,
+                    added_at,
+                    updated_at,
+                    gmail_thread_id,
+                    gmail_message_id,
+                    last_reply_at,
+                    notes,
+                    archived_at,
+                    website,
+                    host_courses,
+                    uet_remaining_courses,
+                    tuition_fees
+                )
+                SELECT
+                    id,
+                    university_name,
+                    country,
+                    email,
+                    CASE
+                        WHEN current_status = 'Approved'
+                        THEN 'Not Contacted'
+                        ELSE current_status
+                    END,
+                    added_at,
+                    updated_at,
+                    gmail_thread_id,
+                    gmail_message_id,
+                    last_reply_at,
+                    notes,
+                    archived_at,
+                    website,
+                    host_courses,
+                    uet_remaining_courses,
+                    tuition_fees
+                FROM universities
+            """)
+
+            connection.execute("DROP TABLE universities")
+            connection.execute(
+                "ALTER TABLE universities_new RENAME TO universities"
+            )
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_universities_archived
+                ON universities(archived_at)
+            """)
+
+            connection.execute("COMMIT")
+
+            violations = connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+
+            if violations:
+                raise RuntimeError(
+                    "Foreign-key violations found after university "
+                    f"migration: {violations}"
+                )
+
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+
+        finally:
+            connection.close()
+
+'''
+
+replace_once(
+    migration_anchor,
+    migration_method + migration_anchor,
+    "University status migration method"
+)
+
+
+# ---------------------------------------------------------
+# 6. Run migration before normal database initialization
+# ---------------------------------------------------------
+
+replace_once(
+'''    def initialize_database(self):
+        with self.connect() as connection:''',
+'''    def initialize_database(self):
+        self._migrate_university_status_constraint()
+
+        with self.connect() as connection:''',
+"Database initialization migration hook"
+)
+
+
+# ---------------------------------------------------------
+# 7. Update the CREATE TABLE CHECK constraint
+# ---------------------------------------------------------
+
+replace_once(
+'''                        current_status IN (
+                            'Not Contacted', 'Draft Created', 'Approved',
+                            'Sent', 'Awaiting Reply', 'Replied',
+                            'Accepted', 'Declined'
+                        )''',
+'''                        current_status IN (
+                            'Not Contacted', 'Draft Created',
+                            'Sent', 'Awaiting Reply', 'Replied',
+                            'Accepted', 'Declined'
+                        )''',
+"New university CHECK constraint"
+)
+
+
+# ---------------------------------------------------------
+# 8. Validate source before writing
+# ---------------------------------------------------------
+
+if source == original:
+    raise RuntimeError("No changes were made.")
+
+temporary = TARGET.with_suffix(".py.tmp")
+backup = TARGET.with_suffix(".py.backup")
+
+if backup.exists():
+    raise FileExistsError(
+        f"Backup already exists: {backup}. "
+        "Rename it before running this upgrader again."
+    )
+
+shutil.copy2(TARGET, backup)
+
+try:
+    temporary.write_text(source, encoding="utf-8")
+    py_compile.compile(str(temporary), doraise=True)
+
+    temporary.replace(TARGET)
+
+except Exception:
+    if temporary.exists():
+        temporary.unlink()
+
+    if backup.exists():
+        shutil.copy2(backup, TARGET)
+
+    raise
+
+
+# ---------------------------------------------------------
+# 9. Back up database before applying schema migration
+# ---------------------------------------------------------
+
+if DB_PATH.exists():
+    db_backup = DB_PATH.with_suffix(".db.backup")
+
+    if db_backup.exists():
+        raise FileExistsError(
+            f"Database backup already exists: {db_backup}. "
+            "Rename it before running the upgrader again."
+        )
+
+    shutil.copy2(DB_PATH, db_backup)
+
+
+print("database.py source upgrade completed.")
+print(f"Source backup: {backup}")
+
+if DB_PATH.exists():
+    print(f"Database backup: {DB_PATH.with_suffix('.db.backup')}")
+
+print()
+print("Next run:")
+print("    python -c \"from database import Database; Database()\"")

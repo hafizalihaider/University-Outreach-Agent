@@ -3,10 +3,18 @@
 Persistent storage for verified university-related Gmail messages.
 
 The message store preserves complete Gmail message content, thread IDs,
-headers, and exact university associations. Legacy classification columns
-remain for compatibility with the existing synchronization worker.
+headers, exact university associations, and incremental classification
+metadata.
+
+Classification behavior:
+- New incoming messages are queued for AI classification.
+- Unchanged messages are not classified repeatedly.
+- Changed subject/body content invalidates an old AI classification.
+- Manual classifications are never overwritten by AI.
+- A failed classification remains pending for a later retry.
 """
 
+import hashlib
 import json
 from datetime import datetime, timezone
 
@@ -35,6 +43,7 @@ class UniversityMessageStore:
         self._initialize_tables()
 
     def _initialize_tables(self):
+        """Create tables and migrate older Gmail message-store schemas."""
         with self.database.connect() as connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS gmail_messages (
@@ -61,6 +70,8 @@ class UniversityMessageStore:
                     ai_confidence REAL,
                     ai_rationale TEXT,
                     manual_category TEXT,
+                    content_hash TEXT,
+                    classified_content_hash TEXT,
                     first_seen_at TEXT NOT NULL,
                     last_synced_at TEXT NOT NULL
                 )
@@ -78,6 +89,54 @@ class UniversityMessageStore:
                     "ALTER TABLE gmail_messages "
                     "ADD COLUMN gmail_thread_id TEXT"
                 )
+
+            if "content_hash" not in columns:
+                connection.execute(
+                    "ALTER TABLE gmail_messages "
+                    "ADD COLUMN content_hash TEXT"
+                )
+
+            if "classified_content_hash" not in columns:
+                connection.execute(
+                    "ALTER TABLE gmail_messages "
+                    "ADD COLUMN classified_content_hash TEXT"
+                )
+
+            # Backfill fingerprints for older records. Existing AI results
+            # are considered current because their original content is not
+            # available for comparison.
+            legacy_rows = connection.execute("""
+                SELECT
+                    gmail_message_id,
+                    subject,
+                    body,
+                    ai_category,
+                    content_hash
+                FROM gmail_messages
+                WHERE content_hash IS NULL
+            """).fetchall()
+
+            for row in legacy_rows:
+                digest = self._content_fingerprint(
+                    row["subject"],
+                    row["body"],
+                )
+
+                connection.execute("""
+                    UPDATE gmail_messages
+                    SET
+                        content_hash = ?,
+                        classified_content_hash = CASE
+                            WHEN ai_category IS NOT NULL
+                            THEN ?
+                            ELSE classified_content_hash
+                        END
+                    WHERE gmail_message_id = ?
+                """, (
+                    digest,
+                    digest,
+                    row["gmail_message_id"],
+                ))
 
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS gmail_message_universities (
@@ -112,6 +171,15 @@ class UniversityMessageStore:
         return datetime.now(timezone.utc).astimezone().isoformat(
             timespec="seconds"
         )
+
+    @staticmethod
+    def _content_fingerprint(subject, body):
+        """Return a stable digest of the message's classification content."""
+        payload = (
+            f"{subject or ''}\n{body or ''}"
+            .encode("utf-8", errors="replace")
+        )
+        return hashlib.sha256(payload).hexdigest()
 
     @staticmethod
     def _serialize(value, default):
@@ -176,6 +244,13 @@ class UniversityMessageStore:
                 if not isinstance(label_ids, list):
                     label_ids = []
 
+                subject = str(message.get("subject") or "")
+                body = str(message.get("body") or "")
+                content_hash = self._content_fingerprint(
+                    subject,
+                    body,
+                )
+
                 connection.execute("""
                     INSERT INTO gmail_messages (
                         gmail_message_id,
@@ -194,11 +269,13 @@ class UniversityMessageStore:
                         html_body,
                         headers_json,
                         label_ids_json,
+                        content_hash,
                         first_seen_at,
                         last_synced_at
                     )
                     VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?
                     )
                     ON CONFLICT(gmail_message_id) DO UPDATE SET
                         gmail_thread_id = excluded.gmail_thread_id,
@@ -216,6 +293,35 @@ class UniversityMessageStore:
                         html_body = excluded.html_body,
                         headers_json = excluded.headers_json,
                         label_ids_json = excluded.label_ids_json,
+                        ai_category = CASE
+                            WHEN gmail_messages.content_hash
+                                 != excluded.content_hash
+                                 AND gmail_messages.manual_category IS NULL
+                            THEN NULL
+                            ELSE gmail_messages.ai_category
+                        END,
+                        ai_confidence = CASE
+                            WHEN gmail_messages.content_hash
+                                 != excluded.content_hash
+                                 AND gmail_messages.manual_category IS NULL
+                            THEN NULL
+                            ELSE gmail_messages.ai_confidence
+                        END,
+                        ai_rationale = CASE
+                            WHEN gmail_messages.content_hash
+                                 != excluded.content_hash
+                                 AND gmail_messages.manual_category IS NULL
+                            THEN NULL
+                            ELSE gmail_messages.ai_rationale
+                        END,
+                        classified_content_hash = CASE
+                            WHEN gmail_messages.content_hash
+                                 != excluded.content_hash
+                                 AND gmail_messages.manual_category IS NULL
+                            THEN NULL
+                            ELSE gmail_messages.classified_content_hash
+                        END,
+                        content_hash = excluded.content_hash,
                         last_synced_at = excluded.last_synced_at
                 """, (
                     message_id,
@@ -226,14 +332,15 @@ class UniversityMessageStore:
                     message.get("to", ""),
                     message.get("cc", ""),
                     message.get("bcc", ""),
-                    message.get("subject", ""),
+                    subject,
                     message.get("date_header", ""),
                     message.get("internal_date"),
                     message.get("snippet", ""),
-                    message.get("body", ""),
+                    body,
                     message.get("html_body", ""),
                     self._serialize(headers, {}),
                     self._serialize(label_ids, []),
+                    content_hash,
                     now,
                     now,
                 ))
@@ -275,32 +382,44 @@ class UniversityMessageStore:
         }
 
     def get_pending_classifications(self, direction=None):
-        """Return messages that have neither AI nor manual classification."""
+        """Return new or changed messages not manually classified."""
         parameters = []
 
         query = """
             SELECT
-                gmail_message_id,
-                direction,
-                subject,
-                body,
-                snippet,
-                ai_category,
-                manual_category
-            FROM gmail_messages
-            WHERE ai_category IS NULL
-              AND manual_category IS NULL
+                m.gmail_message_id,
+                m.direction,
+                m.subject,
+                m.body,
+                m.snippet,
+                m.ai_category,
+                m.manual_category,
+                m.content_hash,
+                m.classified_content_hash,
+                (
+                    SELECT GROUP_CONCAT(mu.university_id, ',')
+                    FROM gmail_message_universities AS mu
+                    WHERE mu.gmail_message_id = m.gmail_message_id
+                ) AS university_ids
+            FROM gmail_messages AS m
+            WHERE m.manual_category IS NULL
+              AND (
+                    m.ai_category IS NULL
+                    OR m.classified_content_hash IS NULL
+                    OR m.content_hash IS NULL
+                    OR m.classified_content_hash != m.content_hash
+              )
         """
 
         if direction is not None:
-            query += " AND direction = ?"
+            query += " AND m.direction = ?"
             parameters.append(self._normalize_direction(direction))
 
         query += """
             ORDER BY
-                CASE WHEN internal_date IS NULL THEN 1 ELSE 0 END,
-                internal_date DESC,
-                id DESC
+                CASE WHEN m.internal_date IS NULL THEN 1 ELSE 0 END,
+                m.internal_date DESC,
+                m.id DESC
         """
 
         with self.database.connect() as connection:
@@ -312,7 +431,7 @@ class UniversityMessageStore:
         return [dict(row) for row in rows]
 
     def get_pending_incoming_classifications(self):
-        """Backward-compatible incoming-only classification queue."""
+        """Return only new or changed incoming messages for AI processing."""
         return self.get_pending_classifications("incoming")
 
     def save_ai_classification(
@@ -323,7 +442,11 @@ class UniversityMessageStore:
         rationale,
         direction="incoming",
     ):
-        """Save a classification only when no prior classification exists."""
+        """Save classification only if content is still current.
+
+        The conditional update protects against a message being synchronized
+        with changed content while an earlier classification is running.
+        """
         message_id = str(gmail_message_id or "").strip()
 
         if not message_id:
@@ -351,11 +474,17 @@ class UniversityMessageStore:
                 SET
                     ai_category = ?,
                     ai_confidence = ?,
-                    ai_rationale = ?
+                    ai_rationale = ?,
+                    classified_content_hash = content_hash
                 WHERE gmail_message_id = ?
                   AND direction = ?
-                  AND ai_category IS NULL
                   AND manual_category IS NULL
+                  AND content_hash IS NOT NULL
+                  AND (
+                        ai_category IS NULL
+                        OR classified_content_hash IS NULL
+                        OR classified_content_hash != content_hash
+                  )
             """, (
                 category,
                 confidence,

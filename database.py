@@ -10,7 +10,6 @@ DATABASE_PATH = Path(__file__).resolve().parent / "data" / "outreach.db"
 STATUSES = (
     "Not Contacted",
     "Draft Created",
-    "Approved",
     "Sent",
     "Awaiting Reply",
     "Replied",
@@ -25,6 +24,7 @@ CAMPAIGN_STATUSES = (
     "Archived",
 )
 
+# Approved remains valid for an individual generated email draft.
 DRAFT_REVIEW_STATUSES = (
     "Pending Review",
     "Approved",
@@ -54,7 +54,10 @@ class Database:
 
     @contextmanager
     def connect(self):
-        connection = sqlite3.connect(self.database_path, timeout=30)
+        connection = sqlite3.connect(
+            self.database_path,
+            timeout=30
+        )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 30000")
@@ -80,7 +83,8 @@ class Database:
                     university_name TEXT NOT NULL,
                     country TEXT NOT NULL,
                     email TEXT NOT NULL UNIQUE,
-                    current_status TEXT NOT NULL DEFAULT 'Not Contacted',
+                    current_status TEXT NOT NULL
+                        DEFAULT 'Not Contacted',
                     added_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     gmail_thread_id TEXT,
@@ -88,17 +92,24 @@ class Database:
                     last_reply_at TEXT,
                     notes TEXT,
                     archived_at TEXT,
+                    website TEXT,
+                    host_courses TEXT,
+                    uet_remaining_courses TEXT,
+                    tuition_fees TEXT,
                     CHECK (
                         current_status IN (
-                            'Not Contacted', 'Draft Created', 'Approved',
-                            'Sent', 'Awaiting Reply', 'Replied',
-                            'Accepted', 'Declined'
+                            'Not Contacted',
+                            'Draft Created',
+                            'Sent',
+                            'Awaiting Reply',
+                            'Replied',
+                            'Accepted',
+                            'Declined'
                         )
                     )
                 )
             """)
 
-            # Backward-compatible university migrations.
             self._ensure_column(
                 connection, "universities", "archived_at", "TEXT"
             )
@@ -109,8 +120,10 @@ class Database:
                 connection, "universities", "host_courses", "TEXT"
             )
             self._ensure_column(
-                connection, "universities",
-                "uet_remaining_courses", "TEXT"
+                connection,
+                "universities",
+                "uet_remaining_courses",
+                "TEXT"
             )
             self._ensure_column(
                 connection, "universities", "tuition_fees", "TEXT"
@@ -194,7 +207,6 @@ class Database:
                 )
             """)
 
-            # Backward-compatible campaign migrations.
             self._ensure_column(
                 connection,
                 "outreach_campaigns",
@@ -232,8 +244,10 @@ class Database:
                     recipient_email TEXT NOT NULL,
                     subject TEXT NOT NULL,
                     body TEXT NOT NULL,
-                    review_status TEXT NOT NULL DEFAULT 'Pending Review',
-                    generation_method TEXT NOT NULL DEFAULT 'Local Processing',
+                    review_status TEXT NOT NULL
+                        DEFAULT 'Pending Review',
+                    generation_method TEXT NOT NULL
+                        DEFAULT 'Local Processing',
                     approved_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -294,9 +308,11 @@ class Database:
                 ON gmail_draft_sync(sync_status)
             """)
 
+        # Run this after the normal initialization transaction has closed.
+        self._migrate_university_status_constraint()
+
     @staticmethod
     def _ensure_column(connection, table, column, definition):
-        """Add a column only when it does not already exist."""
         columns = {
             row["name"]
             for row in connection.execute(
@@ -308,6 +324,220 @@ class Database:
             connection.execute(
                 f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
             )
+
+    def _migrate_university_status_constraint(self):
+        """
+        Rebuild the universities table if its CHECK constraint still
+        permits the obsolete university-level Approved status.
+
+        Existing Approved records are migrated conservatively:
+        1. Gmail-confirmed Email Sent activity -> Sent.
+        2. Existing generated email draft -> Draft Created.
+        3. No evidence -> Not Contacted.
+
+        Existing generated-draft review statuses are not modified.
+        """
+        connection = sqlite3.connect(
+            self.database_path,
+            timeout=30
+        )
+        connection.row_factory = sqlite3.Row
+
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("PRAGMA busy_timeout = 30000")
+
+            table_row = connection.execute("""
+                SELECT sql
+                FROM sqlite_master
+                WHERE type = 'table'
+                  AND name = 'universities'
+            """).fetchone()
+
+            if not table_row:
+                return
+
+            original_sql = table_row["sql"] or ""
+
+            if "'Approved'" not in original_sql:
+                return
+
+            connection.execute("BEGIN IMMEDIATE")
+
+            columns = connection.execute(
+                "PRAGMA table_info(universities)"
+            ).fetchall()
+
+            if not columns:
+                raise RuntimeError(
+                    "Could not inspect the universities table."
+                )
+
+            # Preserve explicit indexes and triggers during the rebuild.
+            schema_objects = connection.execute("""
+                SELECT type, name, sql
+                FROM sqlite_master
+                WHERE tbl_name = 'universities'
+                  AND type IN ('index', 'trigger')
+                  AND sql IS NOT NULL
+                ORDER BY type, name
+            """).fetchall()
+
+            preserved_objects = [
+                row["sql"] for row in schema_objects
+            ]
+
+            definitions = []
+
+            for column in columns:
+                name = column["name"]
+                column_type = column["type"] or ""
+                not_null = bool(column["notnull"])
+                default = column["dflt_value"]
+                primary_key = bool(column["pk"])
+
+                quoted_name = '"' + name.replace('"', '""') + '"'
+
+                if primary_key and name == "id":
+                    definition = f"{quoted_name} INTEGER PRIMARY KEY AUTOINCREMENT"
+                else:
+                    definition = f"{quoted_name} {column_type}".rstrip()
+
+                    if not_null:
+                        definition += " NOT NULL"
+
+                    if default is not None:
+                        definition += f" DEFAULT {default}"
+
+                    if primary_key:
+                        definition += " PRIMARY KEY"
+
+                definitions.append(definition)
+
+            column_names = [row["name"] for row in columns]
+
+            if "email" in column_names:
+                definitions.append('UNIQUE ("email")')
+
+            definitions.append("""
+                CHECK (
+                    current_status IN (
+                        'Not Contacted',
+                        'Draft Created',
+                        'Sent',
+                        'Awaiting Reply',
+                        'Replied',
+                        'Accepted',
+                        'Declined'
+                    )
+                )
+            """)
+
+            connection.execute("""
+                DROP TABLE IF EXISTS universities__status_migration
+            """)
+
+            connection.execute(
+                "CREATE TABLE universities__status_migration (" +
+                ", ".join(definitions) +
+                ")"
+            )
+
+            quoted_columns = ", ".join(
+                '"' + name.replace('"', '""') + '"'
+                for name in column_names
+            )
+
+            connection.execute(
+                f"""
+                INSERT INTO universities__status_migration (
+                    {quoted_columns}
+                )
+                SELECT {quoted_columns}
+                FROM universities
+                """
+            )
+
+            # Only university-level Approved records are migrated.
+            # A confirmed send is stronger evidence than a local draft.
+            has_activity = connection.execute("""
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'table'
+                  AND name = 'activity_history'
+            """).fetchone()
+
+            has_drafts = connection.execute("""
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'table'
+                  AND name = 'generated_email_drafts'
+            """).fetchone()
+
+            if has_activity:
+                sent_condition = """
+                    EXISTS (
+                        SELECT 1
+                        FROM activity_history AS a
+                        WHERE a.university_id =
+                              universities__status_migration.id
+                          AND a.event_type = 'Email Sent'
+                          AND a.gmail_message_id IS NOT NULL
+                          AND TRIM(a.gmail_message_id) != ''
+                    )
+                """
+            else:
+                sent_condition = "0"
+
+            if has_drafts:
+                draft_condition = """
+                    EXISTS (
+                        SELECT 1
+                        FROM generated_email_drafts AS d
+                        WHERE d.university_id =
+                              universities__status_migration.id
+                    )
+                """
+            else:
+                draft_condition = "0"
+
+            connection.execute(f"""
+                UPDATE universities__status_migration
+                SET current_status = CASE
+                    WHEN {sent_condition} THEN 'Sent'
+                    WHEN {draft_condition} THEN 'Draft Created'
+                    ELSE 'Not Contacted'
+                END
+                WHERE current_status = 'Approved'
+            """)
+
+            connection.execute("DROP TABLE universities")
+
+            connection.execute("""
+                ALTER TABLE universities__status_migration
+                RENAME TO universities
+            """)
+
+            for statement in preserved_objects:
+                connection.execute(statement)
+
+            violations = connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+
+            if violations:
+                raise RuntimeError(
+                    "Foreign-key validation failed after university "
+                    f"status migration: {len(violations)} violation(s)."
+                )
+
+            connection.commit()
+
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     # ---------------------------------------------------------
     # UNIVERSITY MANAGEMENT
@@ -439,13 +669,8 @@ class Database:
                   )
                 ORDER BY university_name COLLATE NOCASE
             """, (
-                pattern,
-                pattern,
-                pattern,
-                pattern,
-                pattern,
-                pattern,
-                pattern
+                pattern, pattern, pattern, pattern,
+                pattern, pattern, pattern
             )).fetchall()
 
             return [dict(row) for row in rows]
@@ -540,12 +765,7 @@ class Database:
             )
 
     def delete_universities_permanently(self, university_ids):
-        """Permanently delete universities and dependent local records.
-
-        No deletion activity event is created. Existing university activity,
-        generated drafts, and their Gmail sync metadata are removed first.
-        Campaigns and reusable email templates are retained.
-        """
+        """Permanently delete universities and dependent local records."""
         ids = list(dict.fromkeys(int(value) for value in university_ids))
 
         if not ids:
@@ -721,7 +941,6 @@ class Database:
 
             return True
 
-
     # ---------------------------------------------------------
     # CONFIRMED GMAIL SEND -> UNIVERSITY STATUS
     # ---------------------------------------------------------
@@ -739,10 +958,8 @@ class Database:
         1. Existing local Gmail draft synchronization mapping.
         2. Exact recipient-email match against active universities.
 
-        Only early application statuses are changed to Sent.
-        Later statuses are never overwritten.
-
-        Returns a result dictionary describing the outcome.
+        Only Not Contacted and Draft Created can transition to Sent.
+        Later statuses are preserved.
         """
         gmail_draft_id = str(gmail_draft_id or "").strip()
         gmail_message_id = str(gmail_message_id or "").strip()
@@ -761,8 +978,6 @@ class Database:
         timestamp = local_timestamp()
 
         with self.connect() as connection:
-
-            # Prevent duplicate processing of the same sent message.
             duplicate = connection.execute("""
                 SELECT id, university_id
                 FROM activity_history
@@ -795,7 +1010,6 @@ class Database:
             university_id = None
             association_method = None
 
-            # Priority 1: Match the original local Gmail draft.
             if gmail_draft_id:
                 mapped_rows = connection.execute("""
                     SELECT DISTINCT
@@ -823,7 +1037,6 @@ class Database:
                         )
                     }
 
-            # Priority 2: Exact recipient-email matching.
             if university_id is None:
                 addresses = {
                     address.strip().lower()
@@ -877,11 +1090,9 @@ class Database:
 
             previous_status = university["current_status"]
 
-            # Never regress a university that has progressed beyond Sent.
             update_status = previous_status in {
                 "Not Contacted",
                 "Draft Created",
-                "Approved",
             }
 
             if update_status:
@@ -892,9 +1103,7 @@ class Database:
                     WHERE id = ?
                       AND archived_at IS NULL
                       AND current_status IN (
-                          'Not Contacted',
-                          'Draft Created',
-                          'Approved'
+                          'Not Contacted', 'Draft Created'
                       )
                 """, (timestamp, university_id))
 
@@ -939,6 +1148,231 @@ class Database:
                 "status": new_status,
                 "status_updated": update_status,
                 "association_method": association_method,
+                "gmail_message_id": gmail_message_id
+            }
+
+    # ---------------------------------------------------------
+    # INCOMING GMAIL CLASSIFICATION -> UNIVERSITY STATUS
+    # ---------------------------------------------------------
+
+    def apply_incoming_gmail_decision(
+        self,
+        university_id,
+        category,
+        gmail_message_id,
+        explicit_decision=False
+    ):
+        """
+        Apply a classified incoming university email to its status.
+
+        AI classification is not proof that an email was sent.
+        Therefore this method never creates Sent or Awaiting Reply.
+
+        An incoming message can move a university from Sent,
+        Awaiting Reply, or Replied to Replied.
+
+        Accepted/Declined require explicit_decision=True and a
+        matching acceptance/rejection category.
+
+        Existing Accepted/Declined statuses are never overwritten.
+        """
+        university_id = int(university_id)
+        category = str(category or "").strip()
+        gmail_message_id = str(gmail_message_id or "").strip()
+
+        if not category:
+            raise ValueError("An incoming email category is required.")
+
+        if not gmail_message_id:
+            raise ValueError("A Gmail message ID is required.")
+
+        normalized = category.casefold().replace("_", " ").replace("-", " ")
+        normalized = " ".join(normalized.split())
+
+        acceptance_categories = {
+            "acceptance",
+            "accepted",
+            "offer",
+            "offer of admission",
+            "admission offer",
+        }
+
+        rejection_categories = {
+            "rejection",
+            "rejected",
+            "declined",
+            "unsuccessful",
+        }
+
+        is_acceptance = normalized in acceptance_categories
+        is_rejection = normalized in rejection_categories
+
+        if is_acceptance and explicit_decision:
+            target_status = "Accepted"
+        elif is_rejection and explicit_decision:
+            target_status = "Declined"
+        else:
+            target_status = "Replied"
+
+        timestamp = local_timestamp()
+
+        with self.connect() as connection:
+            university = connection.execute("""
+                SELECT university_name, current_status
+                FROM universities
+                WHERE id = ?
+                  AND archived_at IS NULL
+            """, (university_id,)).fetchone()
+
+            if university is None:
+                return {
+                    "success": False,
+                    "updated": False,
+                    "reason": "The university does not exist or is archived."
+                }
+
+            # Prevent duplicate classification events for the same message.
+            duplicate = connection.execute("""
+                SELECT id
+                FROM activity_history
+                WHERE university_id = ?
+                  AND gmail_message_id = ?
+                  AND event_type = 'Incoming Email Classified'
+            """, (
+                university_id,
+                gmail_message_id
+            )).fetchone()
+
+            if duplicate:
+                return {
+                    "success": True,
+                    "updated": False,
+                    "duplicate": True,
+                    "status": university["current_status"]
+                }
+
+            previous_status = university["current_status"]
+
+            # Never regress a final decision.
+            if previous_status in {"Accepted", "Declined"}:
+                self._record_event(
+                    connection,
+                    university_id,
+                    "Incoming Email Classified",
+                    previous_status,
+                    previous_status,
+                    (
+                        f"Incoming email classified as {category}. "
+                        "Existing final university status was preserved. "
+                        f"Gmail message ID: {gmail_message_id}."
+                    ),
+                    gmail_message_id
+                )
+
+                return {
+                    "success": True,
+                    "updated": False,
+                    "status": previous_status,
+                    "reason": "Existing final status was preserved."
+                }
+
+            # Do not infer that a message is an application reply if
+            # the database has no confirmed sent-outreach status.
+            eligible_statuses = {
+                "Sent",
+                "Awaiting Reply",
+                "Replied",
+            }
+
+            if previous_status not in eligible_statuses:
+                self._record_event(
+                    connection,
+                    university_id,
+                    "Incoming Email Classified",
+                    previous_status,
+                    previous_status,
+                    (
+                        f"Incoming email classified as {category}, "
+                        "but no confirmed sent-outreach status exists. "
+                        "University status was not changed. "
+                        f"Gmail message ID: {gmail_message_id}."
+                    ),
+                    gmail_message_id
+                )
+
+                return {
+                    "success": True,
+                    "updated": False,
+                    "status": previous_status,
+                    "reason": (
+                        "No confirmed sent-outreach status exists."
+                    )
+                }
+
+            # A final decision is accepted only when the classifier's
+            # explicit phrase gate has independently approved it.
+            if target_status in {"Accepted", "Declined"}:
+                pass
+            else:
+                target_status = "Replied"
+
+            if previous_status == target_status:
+                new_status = previous_status
+                updated = False
+            else:
+                connection.execute("""
+                    UPDATE universities
+                    SET current_status = ?,
+                        last_reply_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                      AND archived_at IS NULL
+                """, (
+                    target_status,
+                    timestamp,
+                    timestamp,
+                    university_id
+                ))
+
+                new_status = target_status
+                updated = True
+
+            if not updated:
+                # Still update the last-reply timestamp for a new message.
+                connection.execute("""
+                    UPDATE universities
+                    SET last_reply_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                      AND archived_at IS NULL
+                """, (
+                    timestamp,
+                    timestamp,
+                    university_id
+                ))
+
+            self._record_event(
+                connection,
+                university_id,
+                "Incoming Email Classified",
+                previous_status,
+                new_status,
+                (
+                    f"Incoming university email classified as "
+                    f"{category}. "
+                    f"University status: {previous_status} -> "
+                    f"{new_status}. "
+                    f"Gmail message ID: {gmail_message_id}."
+                ),
+                gmail_message_id
+            )
+
+            return {
+                "success": True,
+                "updated": updated,
+                "previous_status": previous_status,
+                "status": new_status,
+                "category": category,
                 "gmail_message_id": gmail_message_id
             }
 
@@ -1221,13 +1655,6 @@ class Database:
         master_body=None,
         template_id=None
     ):
-        """
-        Create a campaign.
-
-        When template_id is supplied, the template's current subject/body
-        are copied into the campaign as an immutable generation snapshot.
-        Existing callers using campaign_name, subject, body remain valid.
-        """
         campaign_name = campaign_name.strip()
 
         if not campaign_name:
@@ -1422,13 +1849,6 @@ class Database:
         draft,
         generation_method="Ollama"
     ):
-        """
-        Persist one successful generation independently.
-
-        This method is intended for workers that process multiple
-        universities. A failure for another university will not roll
-        back this already committed draft.
-        """
         created = self.create_generated_email_drafts(
             campaign_id,
             [draft],
@@ -1443,13 +1863,6 @@ class Database:
         drafts,
         generation_method="Local Processing"
     ):
-        """
-        Insert a batch atomically.
-
-        For partial-success generation, call
-        create_generated_email_draft once per successful university.
-        New local drafts are marked Local Only, not Pending Create.
-        """
         if not drafts:
             raise ValueError("No email drafts were provided.")
 
@@ -1694,12 +2107,11 @@ class Database:
             """, (draft_id,)).fetchone()
 
             if sync is not None:
-                # Never queue a Gmail operation if this is only a local
-                # draft and no Gmail draft ID exists.
-                if sync["gmail_draft_id"]:
-                    new_status = "Pending Update"
-                else:
-                    new_status = "Local Only"
+                new_status = (
+                    "Pending Update"
+                    if sync["gmail_draft_id"]
+                    else "Local Only"
+                )
 
                 connection.execute("""
                     UPDATE gmail_draft_sync
@@ -1723,9 +2135,7 @@ class Database:
         return True
 
     # ---------------------------------------------------------
-    # LEGACY REVIEW METHODS
-    # Retained temporarily for compatibility with the old GUI.
-    # The new workflow will not require internal approval.
+    # GENERATED DRAFT REVIEW
     # ---------------------------------------------------------
 
     def approve_generated_email_draft(self, draft_id):
@@ -1862,7 +2272,6 @@ class Database:
 
     # ---------------------------------------------------------
     # GMAIL DRAFT SYNCHRONIZATION METADATA
-    # This section does not communicate with Gmail.
     # ---------------------------------------------------------
 
     def update_gmail_draft_sync(
@@ -2020,16 +2429,20 @@ class Database:
             }
 
             for row in status_rows:
-                status_counts[row["current_status"]] = row["total"]
+                status = row["current_status"]
+
+                # Ignore any unexpected legacy value rather than crashing
+                # the dashboard. The migration should remove Approved.
+                if status in status_counts:
+                    status_counts[status] = row["total"]
 
             return {
                 "total_universities": total,
                 "drafts_created": status_counts["Draft Created"],
-                "approved": status_counts["Approved"],
                 "sent": status_counts["Sent"],
                 "accepted": status_counts["Accepted"],
                 "declined": status_counts["Declined"],
-                "status_counts": status_counts
+                "status_counts": status_counts,
             }
 
     # ---------------------------------------------------------

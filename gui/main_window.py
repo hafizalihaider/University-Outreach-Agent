@@ -99,7 +99,10 @@ class MainWindow(QMainWindow):
 
     NAV_BUTTON_HEIGHT = 49
     NAV_ICON_SIZE = QSize(22, 22)
-    GMAIL_SYNC_INTERVAL_MS = 60 * 60 * 1000
+
+    # Synchronize immediately on Dashboard entry, then every ten minutes
+    # while Dashboard remains the active page.
+    GMAIL_SYNC_INTERVAL_MS = 10 * 60 * 1000
 
     def __init__(self, database):
         super().__init__()
@@ -575,6 +578,11 @@ class MainWindow(QMainWindow):
 
         self._refresh_page(page_index)
 
+        # Dashboard-only scheduling:
+        # - entering Dashboard starts the timer and triggers an immediate sync
+        # - leaving Dashboard stops the timer
+        self._update_dashboard_sync_schedule()
+
         if page_index == 1:
             self._refresh_gmail_draft_count()
 
@@ -703,12 +711,7 @@ class MainWindow(QMainWindow):
             self._refresh_gmail_draft_count()
             self._refresh_correspondence_counts()
 
-            if not self.gmail_sync_timer.isActive():
-                self.gmail_sync_timer.start()
-
-            self._start_university_message_sync(
-                "connection verification"
-            )
+            self._update_dashboard_sync_schedule()
 
         else:
             self.gmail_sync_timer.stop()
@@ -728,17 +731,41 @@ class MainWindow(QMainWindow):
     # UNIVERSITY MESSAGE SYNCHRONIZATION
     # ---------------------------------------------------------
 
+    def _update_dashboard_sync_schedule(self):
+        """Run Gmail synchronization only while Dashboard is visible."""
+        dashboard_visible = (
+            self.pages.currentIndex() == 0
+            and self.gmail_connection_page.connected
+        )
+
+        if not dashboard_visible:
+            self.gmail_sync_timer.stop()
+            return
+
+        if not self.gmail_sync_timer.isActive():
+            self.gmail_sync_timer.start()
+
+        # This is intentionally called on Dashboard entry and after Gmail
+        # connection. The worker guard prevents overlapping operations.
+        self._start_university_message_sync("dashboard opened")
+
     def _start_university_message_sync(
         self,
-        trigger="manual refresh",
+        trigger="scheduled",
     ):
         if not self.gmail_connection_page.connected:
+            return
+
+        # Do not synchronize while any other page is active.
+        if self.pages.currentIndex() != 0:
             return
 
         if (
             self.gmail_sync_worker is not None
             and self.gmail_sync_worker.isRunning()
         ):
+            # Coalesce all requests into one pending refresh. A timer tick
+            # must not create an unbounded queue.
             if trigger != "scheduled":
                 self.gmail_sync_refresh_pending = True
                 self.gmail_sync_pending_reason = trigger
@@ -830,30 +857,47 @@ class MainWindow(QMainWindow):
         if not self.gmail_connection_page.connected:
             return
 
-        if not isinstance(result, list):
+        # The worker returns a structured result so Gmail retrieval and
+        # classification statistics remain distinguishable.
+        if isinstance(result, dict):
+            messages = result.get("messages", [])
+            classification_summary = result.get(
+                "classification", {}
+            )
+        elif isinstance(result, list):
+            # Backward compatibility with the previous worker response.
+            messages = result
+            classification_summary = {}
+        else:
             self.gmail_connection_page.diagnostic_label.setText(
                 "Gmail synchronization returned an invalid result."
             )
             return
 
+        if not isinstance(messages, list):
+            self.gmail_connection_page.diagnostic_label.setText(
+                "Gmail synchronization returned invalid message data."
+            )
+            return
+
         incoming = sum(
-            1 for message in result
+            1 for message in messages
             if message.get("direction") == "incoming"
         )
 
         sent = sum(
-            1 for message in result
+            1 for message in messages
             if message.get("direction") == "sent"
         )
 
         drafts = sum(
-            1 for message in result
+            1 for message in messages
             if message.get("direction") == "draft"
         )
 
         matched_universities = set()
 
-        for message in result:
+        for message in messages:
             for university in message.get(
                 "matched_universities", []
             ):
@@ -893,9 +937,16 @@ class MainWindow(QMainWindow):
         sent_stats = classifications["sent"]
         draft_stats = classifications["draft"]
 
+        ai_summary = (
+            f"AI classified this sync: "
+            f"{classification_summary.get('classified', 0)} | "
+            f"Classification failures: "
+            f"{classification_summary.get('failed', 0)}"
+        )
+
         summary = (
             "University email synchronization completed. "
-            f"Verified this sync: {len(result)} | "
+            f"Verified this sync: {len(messages)} | "
             f"Incoming: {incoming} | "
             f"Sent: {sent} | "
             f"Drafts: {drafts} | "
@@ -906,6 +957,7 @@ class MainWindow(QMainWindow):
             f"{incoming_stats['ai'] + sent_stats['ai'] + draft_stats['ai']} | "
             f"Awaiting classification: "
             f"{incoming_stats['pending'] + sent_stats['pending'] + draft_stats['pending']} | "
+            f"{ai_summary} | "
             f"Last sync: {sync_time}"
         )
 
@@ -913,6 +965,9 @@ class MainWindow(QMainWindow):
 
         self._refresh_correspondence_counts()
         self._refresh_correspondence_pages()
+
+        # Refresh dashboard statistics after status transitions.
+        self.dashboard.refresh()
 
         print("\n========== UNIVERSITY GMAIL SYNC ==========")
         print(summary)
@@ -954,17 +1009,22 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
 
-        if self.gmail_sync_refresh_pending:
-            trigger = (
-                self.gmail_sync_pending_reason
-                or "queued refresh"
-            )
+        if not self.gmail_sync_refresh_pending:
+            return
 
-            self.gmail_sync_refresh_pending = False
-            self.gmail_sync_pending_reason = None
+        trigger = (
+            self.gmail_sync_pending_reason
+            or "queued refresh"
+        )
 
-            if self.gmail_connection_page.connected:
-                self._start_university_message_sync(trigger)
+        self.gmail_sync_refresh_pending = False
+        self.gmail_sync_pending_reason = None
+
+        if (
+            self.gmail_connection_page.connected
+            and self.pages.currentIndex() == 0
+        ):
+            self._start_university_message_sync(trigger)
 
     # ---------------------------------------------------------
     # GMAIL DRAFT COUNT
@@ -1100,7 +1160,12 @@ class MainWindow(QMainWindow):
         if self.bulk_email_page:
             self.bulk_email_page.load_universities()
 
-        if self.gmail_connection_page.connected:
+        # A directory change requires a new Gmail match pass, but only
+        # when the Dashboard is currently active.
+        if (
+            self.gmail_connection_page.connected
+            and self.pages.currentIndex() == 0
+        ):
             self._start_university_message_sync(
                 "university directory update"
             )

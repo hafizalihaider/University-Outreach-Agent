@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from email.utils import getaddresses
 from typing import Any, Iterable
 
@@ -62,7 +63,6 @@ CLASSIFICATION_CATEGORIES_BY_DIRECTION = {
     "draft": DRAFT_CATEGORIES,
 }
 
-# Backward compatibility with existing incoming-classification code.
 CLASSIFICATION_CATEGORIES = INCOMING_CATEGORIES
 
 
@@ -168,10 +168,12 @@ def _incoming_classification_rules() -> str:
 INCOMING EMAIL CATEGORY DEFINITIONS:
 
 1. Acceptance:
-   Explicit acceptance, admission, selection, or approval.
+   An explicit, unambiguous offer of admission or selection to THIS
+   applicant for the relevant exchange program or application.
 
 2. Rejection:
-   Explicit rejection or denial of the applicant or application.
+   An explicit, unambiguous statement that THIS applicant or application
+   has been rejected, denied, or not selected.
 
 3. Waiting List:
    Explicit placement on a waiting list, waitlist, or reserve list.
@@ -225,6 +227,12 @@ INCOMING CLASSIFICATION RULES:
 - Waiting List requires an explicit waiting-list decision.
 - Receipt confirmation is Acknowledgement, not Acceptance.
 - Under Review is not Acceptance.
+- "Approved" alone is not an admission decision. Identify what was approved.
+- Conditional offers are not final Acceptance.
+- A nomination awaiting confirmation is not final Acceptance.
+- Requests for further documents are not Acceptance.
+- If no final applicant-level decision is communicated, choose the
+  appropriate non-final category.
 - Select the primary purpose of the message.
 - Be conservative when evidence is insufficient.
 """
@@ -335,6 +343,54 @@ Subject:
 Email body:
 {str(body or "")[:9000]}
 """
+
+
+# ---------------------------------------------------------------------------
+# INDEPENDENT FINAL-DECISION EVIDENCE CHECK
+# ---------------------------------------------------------------------------
+
+def has_explicit_admission_decision(
+    subject: str,
+    body: str,
+    category: str,
+) -> bool:
+    """Check for explicit applicant-level acceptance/rejection language.
+
+    The AI category is not sufficient evidence by itself. This independent
+    phrase gate deliberately favors false negatives over false acceptance.
+
+    A message that fails this check must not move a university to Accepted
+    or Declined. It can still be stored and classified as correspondence.
+    """
+    category = str(category or "").strip()
+    text = f"{subject or ''}\n{body or ''}".lower()
+    text = re.sub(r"\s+", " ", text)
+
+    if category == "Acceptance":
+        patterns = (
+            r"we are pleased to (?:offer you|inform you that you have been selected)",
+            r"your application has been accepted",
+            r"you have been (?:admitted|accepted|selected) for",
+            r"we hereby offer you (?:admission|a place|a position)",
+            r"offer of admission",
+            r"you have received an offer of",
+        )
+
+    elif category == "Rejection":
+        patterns = (
+            r"we regret to inform you",
+            r"your application has been rejected",
+            r"your application was unsuccessful",
+            r"you have not been selected",
+            r"we are unable to offer you admission",
+            r"you have not been admitted",
+            r"we cannot offer you a place",
+        )
+
+    else:
+        return False
+
+    return any(re.search(pattern, text) for pattern in patterns)
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,11 @@ from PySide6.QtCore import QThread, Signal
 
 from database import Database
 from services.gmail_client import GmailClient
+from services.ollama_client import OllamaClient
+from services.university_email_filter import (
+    classify_incoming_message,
+    has_explicit_admission_decision,
+)
 from services.university_gmail_sync import retrieve_university_messages
 from services.university_message_store import UniversityMessageStore
 
@@ -488,11 +493,16 @@ class GmailWorker(QThread):
         return total
 
     # ---------------------------------------------------------
-    # UNIVERSITY MESSAGE SYNCHRONIZATION
+    # UNIVERSITY MESSAGE SYNCHRONIZATION AND CLASSIFICATION
     # ---------------------------------------------------------
 
     def _sync_university_messages(self, arguments):
+        """Retrieve Gmail messages, store them, then classify pending replies.
 
+        Gmail retrieval/storage is the primary operation. Ollama classification
+        is best-effort: a local model outage must not turn a successful Gmail
+        synchronization into a failed operation.
+        """
         maximum = arguments.get(
             "max_results_per_query",
             500,
@@ -510,9 +520,6 @@ class GmailWorker(QThread):
                 "max_results_per_query must be a positive integer."
             )
 
-        # IMPORTANT:
-        # retrieve_university_messages expects a list of university
-        # dictionaries, not a Database object.
         university_rows = self.database.get_universities()
 
         if not isinstance(university_rows, list):
@@ -527,9 +534,160 @@ class GmailWorker(QThread):
             max_results_per_query=maximum,
         )
 
+        # Persist Gmail evidence before attempting AI inference.
         self.store.save_messages(verified_messages)
 
-        return verified_messages
+        classification_summary = {
+            "classified": 0,
+            "failed": 0,
+            "skipped": 0,
+        }
+
+        try:
+            classification_summary = (
+                self._classify_pending_incoming_messages()
+            )
+
+        except Exception as error:
+            # Keep the Gmail sync successful. Pending records remain in the
+            # database and can be retried during the next scheduled sync.
+            print(
+                "Incoming email classification unavailable: "
+                f"{type(error).__name__}: {error}"
+            )
+
+        return {
+            "messages": verified_messages,
+            "classification": classification_summary,
+        }
+
+    def _classify_pending_incoming_messages(self):
+        """Classify only new or materially changed incoming messages.
+
+        The store's pending query must return incoming messages whose current
+        content hash has not yet been classified, plus their associated
+        university IDs. Existing manual classifications are excluded by the
+        store. A message is marked classified only after a successful model
+        response and a successful conditional database update.
+        """
+        pending = self.store.get_pending_incoming_classifications()
+
+        if not pending:
+            return {
+                "classified": 0,
+                "failed": 0,
+                "skipped": 0,
+            }
+
+        # One client per sync operation; never construct one per email.
+        ollama_client = OllamaClient()
+
+        classified = 0
+        failed = 0
+        skipped = 0
+
+        for message in pending:
+            message_id = str(
+                message.get("gmail_message_id") or ""
+            ).strip()
+
+            if not message_id:
+                skipped += 1
+                continue
+
+            subject = str(message.get("subject") or "")
+            body = str(
+                message.get("body") or message.get("snippet") or ""
+            )
+
+            try:
+                result = classify_incoming_message(
+                    ollama_client,
+                    subject,
+                    body,
+                )
+
+                if not isinstance(result, dict):
+                    raise TypeError(
+                        "Classifier returned an invalid result."
+                    )
+
+                category = str(
+                    result.get("category") or "Unclear"
+                ).strip()
+
+                confidence = result.get("confidence", 0.0)
+                rationale = str(
+                    result.get("rationale") or ""
+                ).strip()
+
+                # Persist only if the content has not changed since it was
+                # selected for classification and no manual label exists.
+                saved = self.store.save_ai_classification(
+                    gmail_message_id=message_id,
+                    category=category,
+                    confidence=confidence,
+                    rationale=rationale,
+                    direction="incoming",
+                )
+
+                if not saved:
+                    skipped += 1
+                    continue
+
+                classified += 1
+
+                # AI labels are not automatically treated as final decisions.
+                # Only explicit acceptance/rejection language can advance
+                # a university to Accepted or Declined.
+                explicit_decision = (
+                    has_explicit_admission_decision(
+                        subject,
+                        body,
+                        category,
+                    )
+                )
+
+                university_ids = message.get(
+                    "university_ids", []
+                )
+
+                if isinstance(university_ids, str):
+                    university_ids = [
+                        value.strip()
+                        for value in university_ids.split(",")
+                        if value.strip()
+                    ]
+
+                if not isinstance(university_ids, (list, tuple, set)):
+                    university_ids = []
+
+                for university_id in university_ids:
+                    try:
+                        university_id = int(university_id)
+                    except (TypeError, ValueError):
+                        continue
+
+                    self.database.apply_incoming_gmail_decision(
+                        university_id=university_id,
+                        category=category,
+                        gmail_message_id=message_id,
+                        explicit_decision=explicit_decision,
+                    )
+
+            except Exception as error:
+                failed += 1
+                print(
+                    "Incoming email classification failed "
+                    f"for {message_id}: "
+                    f"{type(error).__name__}: {error}"
+                )
+
+        return {
+            "classified": classified,
+            "failed": failed,
+            "skipped": skipped,
+        }
 
     # ---------------------------------------------------------
     # MOVE MESSAGE(S) TO GMAIL TRASH
@@ -542,7 +700,6 @@ class GmailWorker(QThread):
             "message_id",
         )
 
-        # Gmail must confirm the operation before local deletion.
         result = (
             self._service()
             .users()
@@ -591,9 +748,6 @@ class GmailWorker(QThread):
 
         service = self._service()
 
-        # Sequential processing prevents overlapping Gmail mutations.
-        # Each local record is removed only after its own successful
-        # Gmail Trash response.
         for message_id in unique_ids:
 
             try:
