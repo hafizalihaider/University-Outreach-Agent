@@ -20,6 +20,7 @@ from gui.email_template import EmailTemplatePage
 from gui.bulk_email import BulkEmail
 from gui.gmail_connection import GmailConnectionPage
 from gui.gmail_drafts import GmailDraftsPage
+from gui.email_correspondence import EmailCorrespondencePage
 from gui.activity_history import ActivityHistoryPage
 from gui.styles import APP_STYLE
 from gui.icons import IconWidget, make_icon
@@ -68,16 +69,25 @@ class MainWindow(QMainWindow):
             "Review application events, Gmail operations, and AI workflows.",
             "APPLICATION ACTIVITY LOG",
         ),
+        7: (
+            "Email Correspondence",
+            "Review incoming university replies, sent emails, "
+            "and their AI classifications.",
+            "UNIVERSITY EMAIL CORRESPONDENCE",
+        ),
     }
 
+    # icon, label, stacked page index, optional correspondence direction
     NAVIGATION_ITEMS = [
-        ("dashboard", "Dashboard"),
-        ("university", "Universities"),
-        ("mail", "Email Template"),
-        ("send", "Bulk Email"),
-        ("outreach", "Gmail Connection"),
-        ("mail", "Gmail Drafts"),
-        ("history", "Activity History"),
+        ("dashboard", "Dashboard", 0, None),
+        ("university", "Universities", 1, None),
+        ("mail", "Email Template", 2, None),
+        ("send", "Bulk Email", 3, None),
+        ("outreach", "Gmail Connection", 4, None),
+        ("mail", "Incoming", 7, "incoming"),
+        ("send", "Sent Emails", 7, "sent"),
+        ("mail", "Gmail Drafts", 5, None),
+        ("history", "Activity History", 6, None),
     ]
 
     NAV_BUTTON_HEIGHT = 49
@@ -91,15 +101,13 @@ class MainWindow(QMainWindow):
         self.activity_logger = ActivityLogger(database)
 
         self.navigation_buttons = []
-        self.navigation_icons = [
-            icon_name for icon_name, _ in self.NAVIGATION_ITEMS
-        ]
+        self.navigation_icons = []
+        self.navigation_targets = []
+        self.navigation_directions = []
+        self.navigation_custom_labels = {}
 
         self.gmail_status_icon = None
         self.gmail_status_label = None
-
-        self.gmail_drafts_button = None
-        self.gmail_drafts_count_label = None
 
         self.gmail_count_worker = None
         self.gmail_count_refresh_pending = False
@@ -109,6 +117,9 @@ class MainWindow(QMainWindow):
         self.gmail_sync_pending_reason = None
 
         self.last_gmail_sync_at = None
+
+        self.correspondence_count_labels = {}
+        self.gmail_drafts_count_label = None
 
         self.gmail_sync_timer = QTimer(self)
         self.gmail_sync_timer.setInterval(
@@ -130,7 +141,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def build_ui(self):
-
         central = QWidget()
         self.setCentralWidget(central)
 
@@ -163,7 +173,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def _initialize_pages(self):
-
         self.dashboard = Dashboard(self.database)
         self.universities_page = UniversitiesPage(self.database)
         self.email_template_page = EmailTemplatePage(self.database)
@@ -182,6 +191,11 @@ class MainWindow(QMainWindow):
             self.activity_logger,
         )
 
+        self.email_correspondence_page = EmailCorrespondencePage(
+            self.database
+        )
+
+        # Existing page indices are preserved.
         self.content_pages = {
             0: self.dashboard,
             1: self.universities_page,
@@ -190,6 +204,7 @@ class MainWindow(QMainWindow):
             4: self.gmail_connection_page,
             5: self.gmail_drafts_page,
             6: self.activity_history_page,
+            7: self.email_correspondence_page,
         }
 
         for page in self.content_pages.values():
@@ -202,7 +217,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def _connect_page_signals(self):
-
         self.universities_page.records_changed.connect(
             self._on_university_data_changed
         )
@@ -220,7 +234,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def _navigation_button_style(self, active=False):
-
         if active:
             background = "#173653"
             border = "#285B80"
@@ -277,11 +290,9 @@ class MainWindow(QMainWindow):
         """
 
     def _apply_navigation_style(self, button, active=False):
-
         button.setStyleSheet(
             self._navigation_button_style(active)
         )
-
         button.style().unpolish(button)
         button.style().polish(button)
         button.update()
@@ -291,7 +302,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def _build_sidebar(self):
-
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(258)
@@ -315,12 +325,7 @@ class MainWindow(QMainWindow):
         logo_layout.setContentsMargins(0, 0, 0, 0)
         logo_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        logo_icon = IconWidget(
-            "outreach",
-            "#66D2FF",
-            30,
-        )
-
+        logo_icon = IconWidget("outreach", "#66D2FF", 30)
         logo_layout.addWidget(
             logo_icon,
             0,
@@ -351,124 +356,57 @@ class MainWindow(QMainWindow):
         layout.addWidget(section)
         layout.addSpacing(5)
 
-        for index, (icon_name, name) in enumerate(
+        for icon_name, name, page_index, direction in (
             self.NAVIGATION_ITEMS
         ):
-
             button = QPushButton()
             button.setObjectName("Navigation")
-            button.setText(name)
-
-            button.setIconSize(self.NAV_ICON_SIZE)
             button.setCursor(
                 Qt.CursorShape.PointingHandCursor
             )
-
             button.setMinimumHeight(self.NAV_BUTTON_HEIGHT)
             button.setMaximumHeight(self.NAV_BUTTON_HEIGHT)
-
             button.setCheckable(True)
-            button.setChecked(index == 0)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-            button.setFocusPolicy(
-                Qt.FocusPolicy.NoFocus
+            active = (
+                page_index == 0
+                and direction is None
             )
 
-            button.setIcon(
-                make_icon(
-                    icon_name,
-                    "#70D1FF" if index == 0 else "#9CAFC7",
-                    24,
-                )
-            )
+            button.setChecked(active)
 
-            self._apply_navigation_style(
-                button,
-                active=(index == 0),
-            )
+            self._apply_navigation_style(button, active)
 
             button.clicked.connect(
-                lambda checked=False, page=index:
-                self.navigate_to(page)
+                lambda checked=False, target=page_index,
+                selected_direction=direction:
+                self.navigate_to(target, selected_direction)
             )
 
             self.navigation_buttons.append(button)
+            self.navigation_icons.append(icon_name)
+            self.navigation_targets.append(page_index)
+            self.navigation_directions.append(direction)
 
-            if index == 5:
-
-                self.gmail_drafts_button = button
-
-                self.gmail_drafts_count_label = QLabel("—")
-                self.gmail_drafts_count_label.setObjectName(
-                    "GmailDraftCount"
+            if direction in ("incoming", "sent") or name == "Gmail Drafts":
+                self._build_badged_navigation_button(
+                    button,
+                    icon_name,
+                    name,
+                    direction,
+                    active,
                 )
-
-                self.gmail_drafts_count_label.setAlignment(
-                    Qt.AlignmentFlag.AlignCenter
-                )
-
-                self.gmail_drafts_count_label.setFixedSize(
-                    29, 29
-                )
-
-                self.gmail_drafts_count_label.setStyleSheet("""
-                    QLabel#GmailDraftCount {
-                        background-color: #243449;
-                        color: #FFFFFF;
-                        border: 1px solid #6685A5;
-                        border-radius: 5px;
-                        font-size: 10px;
-                        font-weight: 700;
-                        padding: 0px;
-                    }
-                """)
-
-                button_layout = QHBoxLayout(button)
-                button_layout.setContentsMargins(
-                    14, 0, 10, 0
-                )
-                button_layout.setSpacing(10)
-
-                button.setIcon(QIcon())
-                button.setText("")
-
-                icon_label = QLabel()
-                icon_label.setObjectName(
-                    "GmailDraftNavigationIcon"
-                )
-                icon_label.setPixmap(
+            else:
+                button.setText(name)
+                button.setIcon(
                     make_icon(
                         icon_name,
-                        "#9CAFC7",
+                        "#70D1FF" if active else "#9CAFC7",
                         24,
-                    ).pixmap(self.NAV_ICON_SIZE)
+                    )
                 )
-                icon_label.setFixedSize(
-                    self.NAV_ICON_SIZE
-                )
-
-                text_label = QLabel(name)
-                text_label.setObjectName(
-                    "GmailDraftNavigationText"
-                )
-                text_label.setStyleSheet("""
-                    QLabel#GmailDraftNavigationText {
-                        background: transparent;
-                        border: none;
-                        color: #9CAFC7;
-                        font-size: 14px;
-                        font-weight: 600;
-                    }
-                """)
-
-                button_layout.addWidget(icon_label)
-                button_layout.addWidget(text_label, 1)
-                button_layout.addWidget(
-                    self.gmail_drafts_count_label
-                )
-
-                self.gmail_drafts_icon_label = icon_label
-                self.gmail_drafts_text_label = text_label
+                button.setIconSize(self.NAV_ICON_SIZE)
 
             layout.addWidget(button)
 
@@ -536,12 +474,75 @@ class MainWindow(QMainWindow):
 
         return sidebar
 
+    def _build_badged_navigation_button(
+        self,
+        button,
+        icon_name,
+        name,
+        direction,
+        active,
+    ):
+        button.setIcon(QIcon())
+        button.setText("")
+
+        button_layout = QHBoxLayout(button)
+        button_layout.setContentsMargins(14, 0, 10, 0)
+        button_layout.setSpacing(10)
+
+        icon_label = QLabel()
+        icon_label.setFixedSize(self.NAV_ICON_SIZE)
+        icon_label.setPixmap(
+            make_icon(
+                icon_name,
+                "#70D1FF" if active else "#9CAFC7",
+                24,
+            ).pixmap(self.NAV_ICON_SIZE)
+        )
+
+        text_label = QLabel(name)
+        text_label.setStyleSheet(f"""
+            background: transparent;
+            border: none;
+            color: {"#70D1FF" if active else "#9CAFC7"};
+            font-size: 14px;
+            font-weight: {700 if active else 600};
+        """)
+
+        count_label = QLabel("—")
+        count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        count_label.setFixedSize(29, 29)
+        count_label.setStyleSheet("""
+            QLabel {
+                background-color: #243449;
+                color: #FFFFFF;
+                border: 1px solid #6685A5;
+                border-radius: 5px;
+                font-size: 10px;
+                font-weight: 700;
+                padding: 0px;
+            }
+        """)
+
+        button_layout.addWidget(icon_label)
+        button_layout.addWidget(text_label, 1)
+        button_layout.addWidget(count_label)
+
+        if direction in ("incoming", "sent"):
+            self.correspondence_count_labels[direction] = count_label
+        else:
+            self.gmail_drafts_count_label = count_label
+
+        self.navigation_custom_labels[button] = {
+            "icon": icon_label,
+            "text": text_label,
+            "icon_name": icon_name,
+        }
+
     # ---------------------------------------------------------
     # NAVIGATION
     # ---------------------------------------------------------
 
-    def navigate_to(self, page_index):
-
+    def navigate_to(self, page_index, direction=None):
         if not isinstance(page_index, int):
             return
 
@@ -549,8 +550,7 @@ class MainWindow(QMainWindow):
             return
 
         self.pages.setCurrentIndex(page_index)
-
-        self._update_navigation_buttons(page_index)
+        self._update_navigation_buttons(page_index, direction)
 
         self.header_panel.set_page_info(
             *self.PAGE_INFO[page_index]
@@ -561,72 +561,72 @@ class MainWindow(QMainWindow):
         if page_index == 5:
             self._refresh_gmail_draft_count()
 
-    def _update_navigation_buttons(self, active_index):
-
-        for index, button in enumerate(
-            self.navigation_buttons
-        ):
-
-            is_active = index == active_index
-
-            button.setChecked(is_active)
-
-            self._apply_navigation_style(
-                button,
-                active=is_active,
+        elif page_index == 7 and direction:
+            self.email_correspondence_page.open_direction(
+                direction
             )
 
-            if index == 5:
+    def _update_navigation_buttons(
+        self,
+        active_page,
+        active_direction=None,
+    ):
+        for index, button in enumerate(self.navigation_buttons):
+            target_page = self.navigation_targets[index]
+            target_direction = self.navigation_directions[index]
 
-                icon_color = (
-                    "#70D1FF"
-                    if is_active
-                    else "#9CAFC7"
+            is_active = target_page == active_page
+
+            if target_page == 7:
+                is_active = (
+                    target_page == active_page
+                    and target_direction == active_direction
                 )
 
-                self.gmail_drafts_icon_label.setPixmap(
+            elif active_page == 7:
+                is_active = False
+
+            button.setChecked(is_active)
+            self._apply_navigation_style(button, is_active)
+
+            custom = self.navigation_custom_labels.get(button)
+
+            if custom:
+                icon_color = (
+                    "#70D1FF" if is_active else "#9CAFC7"
+                )
+
+                custom["icon"].setPixmap(
                     make_icon(
-                        self.navigation_icons[index],
+                        custom["icon_name"],
                         icon_color,
                         24,
                     ).pixmap(self.NAV_ICON_SIZE)
                 )
 
-                self.gmail_drafts_text_label.setStyleSheet(
-                    f"""
-                    QLabel#GmailDraftNavigationText {{
-                        background: transparent;
-                        border: none;
-                        color: {icon_color};
-                        font-size: 14px;
-                        font-weight: {
-                            700 if is_active else 600
-                        };
-                    }}
-                    """
-                )
+                custom["text"].setStyleSheet(f"""
+                    background: transparent;
+                    border: none;
+                    color: {icon_color};
+                    font-size: 14px;
+                    font-weight: {700 if is_active else 600};
+                """)
 
     # ---------------------------------------------------------
     # PAGE REFRESH
     # ---------------------------------------------------------
 
     def _refresh_page(self, page_index):
-
         page = self.content_pages.get(page_index)
 
         if page is None:
             return
 
-        refresh_method = getattr(
-            page,
-            "refresh",
-            None,
-        )
+        refresh_method = getattr(page, "refresh", None)
 
         if callable(refresh_method):
             try:
                 refresh_method()
-
             except Exception as error:
                 print(
                     f"Page refresh failed "
@@ -634,13 +634,51 @@ class MainWindow(QMainWindow):
                 )
 
     # ---------------------------------------------------------
+    # CORRESPONDENCE COUNTS
+    # ---------------------------------------------------------
+
+    def _refresh_correspondence_counts(self):
+        """Read total stored messages for incoming and sent directions."""
+        try:
+            with self.database.connect() as connection:
+                rows = connection.execute("""
+                    SELECT direction, COUNT(*) AS total
+                    FROM gmail_messages
+                    WHERE direction IN ('incoming', 'sent')
+                    GROUP BY direction
+                """).fetchall()
+
+            counts = {
+                "incoming": 0,
+                "sent": 0,
+            }
+
+            for row in rows:
+                counts[row["direction"]] = row["total"]
+
+            for direction, label in (
+                self.correspondence_count_labels.items()
+            ):
+                count = counts.get(direction, 0)
+                label.setText(str(count))
+                label.setToolTip(
+                    f"{count} stored {direction} email(s)"
+                )
+
+        except Exception as error:
+            print(
+                f"Correspondence count refresh failed: {error}"
+            )
+
+            for label in self.correspondence_count_labels.values():
+                label.setText("!")
+
+    # ---------------------------------------------------------
     # GMAIL CONNECTION STATUS
     # ---------------------------------------------------------
 
     def _update_gmail_sidebar(self, connected, email):
-
         if connected:
-
             self.gmail_status_icon.setStyleSheet(
                 "color: #63D7A7; font-size: 12px;"
             )
@@ -650,6 +688,7 @@ class MainWindow(QMainWindow):
             )
 
             self._refresh_gmail_draft_count()
+            self._refresh_correspondence_counts()
 
             if not self.gmail_sync_timer.isActive():
                 self.gmail_sync_timer.start()
@@ -659,7 +698,6 @@ class MainWindow(QMainWindow):
             )
 
         else:
-
             self.gmail_sync_timer.stop()
             self.gmail_sync_refresh_pending = False
             self.gmail_sync_pending_reason = None
@@ -668,9 +706,7 @@ class MainWindow(QMainWindow):
                 "color: #FFB45B; font-size: 12px;"
             )
 
-            self.gmail_status_label.setText(
-                "Not connected"
-            )
+            self.gmail_status_label.setText("Not connected")
 
             self.gmail_count_refresh_pending = False
             self._set_gmail_draft_count("—")
@@ -683,7 +719,6 @@ class MainWindow(QMainWindow):
         self,
         trigger="manual refresh",
     ):
-
         if not self.gmail_connection_page.connected:
             return
 
@@ -691,11 +726,9 @@ class MainWindow(QMainWindow):
             self.gmail_sync_worker is not None
             and self.gmail_sync_worker.isRunning()
         ):
-
             if trigger != "scheduled":
                 self.gmail_sync_refresh_pending = True
                 self.gmail_sync_pending_reason = trigger
-
             return
 
         self.gmail_connection_page.diagnostic_label.setText(
@@ -713,11 +746,9 @@ class MainWindow(QMainWindow):
         worker.operation_succeeded.connect(
             self._on_university_sync_succeeded
         )
-
         worker.operation_failed.connect(
             self._on_university_sync_failed
         )
-
         worker.finished.connect(
             self._on_university_sync_finished
         )
@@ -725,21 +756,61 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _get_stored_message_count(self):
-
         with self.database.connect() as connection:
             return connection.execute(
                 "SELECT COUNT(*) FROM gmail_messages"
             ).fetchone()[0]
 
     def _get_stored_association_count(self):
-
         with self.database.connect() as connection:
             return connection.execute(
                 "SELECT COUNT(*) FROM gmail_message_universities"
             ).fetchone()[0]
 
-    def _on_university_sync_succeeded(self, operation, result):
+    def _get_classification_counts(self):
+        with self.database.connect() as connection:
+            rows = connection.execute("""
+                SELECT
+                    direction,
+                    COUNT(*) AS total,
+                    SUM(
+                        CASE WHEN ai_category IS NOT NULL
+                        THEN 1 ELSE 0 END
+                    ) AS ai_classified,
+                    SUM(
+                        CASE WHEN manual_category IS NOT NULL
+                        THEN 1 ELSE 0 END
+                    ) AS manually_classified,
+                    SUM(
+                        CASE WHEN ai_category IS NULL
+                          AND manual_category IS NULL
+                        THEN 1 ELSE 0 END
+                    ) AS pending
+                FROM gmail_messages
+                GROUP BY direction
+            """).fetchall()
 
+        result = {
+            direction: {
+                "total": 0,
+                "ai": 0,
+                "manual": 0,
+                "pending": 0,
+            }
+            for direction in ("incoming", "sent", "draft")
+        }
+
+        for row in rows:
+            result[row["direction"]] = {
+                "total": row["total"] or 0,
+                "ai": row["ai_classified"] or 0,
+                "manual": row["manually_classified"] or 0,
+                "pending": row["pending"] or 0,
+            }
+
+        return result
+
+    def _on_university_sync_succeeded(self, operation, result):
         if operation != "sync_university_messages":
             return
 
@@ -770,11 +841,9 @@ class MainWindow(QMainWindow):
         matched_universities = set()
 
         for message in result:
-
             for university in message.get(
                 "matched_universities", []
             ):
-
                 university_id = university.get("id")
                 university_email = university.get("email", "")
 
@@ -787,14 +856,13 @@ class MainWindow(QMainWindow):
                     matched_universities.add(identity)
 
         try:
-
             stored_messages = self._get_stored_message_count()
             stored_associations = (
                 self._get_stored_association_count()
             )
+            classifications = self._get_classification_counts()
 
         except Exception as error:
-
             self.gmail_connection_page.diagnostic_label.setText(
                 "Gmail synchronization retrieved messages, "
                 "but database verification failed: "
@@ -807,6 +875,11 @@ class MainWindow(QMainWindow):
         sync_time = self.last_gmail_sync_at.strftime(
             "%d-%m-%Y %I:%M:%S %p"
         )
+
+        incoming_stats = classifications["incoming"]
+        sent_stats = classifications["sent"]
+        draft_stats = classifications["draft"]
+
         summary = (
             "University email synchronization completed. "
             f"Verified this sync: {len(result)} | "
@@ -814,18 +887,34 @@ class MainWindow(QMainWindow):
             f"Sent: {sent} | "
             f"Drafts: {drafts} | "
             f"Matched universities: {len(matched_universities)} | "
-            f"Messages stored in database: {stored_messages} | "
+            f"Messages stored: {stored_messages} | "
             f"University associations: {stored_associations} | "
-            f"Last sync: {sync_time}. "
-            "AI classification has not yet been performed."
+            f"AI classified: "
+            f"{incoming_stats['ai'] + sent_stats['ai'] + draft_stats['ai']} | "
+            f"Awaiting classification: "
+            f"{incoming_stats['pending'] + sent_stats['pending'] + draft_stats['pending']} | "
+            f"Last sync: {sync_time}"
         )
 
-        self.gmail_connection_page.diagnostic_label.setText(
-            summary
-        )
+        self.gmail_connection_page.diagnostic_label.setText(summary)
+
+        self._refresh_correspondence_counts()
+
+        if self.pages.currentIndex() == 7:
+            self.email_correspondence_page.refresh()
 
         print("\n========== UNIVERSITY GMAIL SYNC ==========")
         print(summary)
+
+        for direction, stats in classifications.items():
+            print(
+                f"{direction.capitalize()}: "
+                f"{stats['total']} total, "
+                f"{stats['ai']} AI classified, "
+                f"{stats['manual']} manually classified, "
+                f"{stats['pending']} pending"
+            )
+
         print("===========================================\n")
 
     def _on_university_sync_failed(
@@ -833,7 +922,6 @@ class MainWindow(QMainWindow):
         operation,
         error_message,
     ):
-
         if operation != "sync_university_messages":
             return
 
@@ -849,7 +937,6 @@ class MainWindow(QMainWindow):
             )
 
     def _on_university_sync_finished(self):
-
         worker = self.gmail_sync_worker
         self.gmail_sync_worker = None
 
@@ -857,7 +944,6 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
 
         if self.gmail_sync_refresh_pending:
-
             trigger = (
                 self.gmail_sync_pending_reason
                 or "queued refresh"
@@ -874,7 +960,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def _set_gmail_draft_count(self, value):
-
         if self.gmail_drafts_count_label is None:
             return
 
@@ -882,21 +967,16 @@ class MainWindow(QMainWindow):
 
         if value == "—":
             tooltip = "Gmail draft count unavailable"
-
         elif value == "...":
             tooltip = "Retrieving Gmail draft count..."
-
         elif value == "!":
             tooltip = "Could not retrieve Gmail draft count"
-
         else:
             tooltip = f"{value} draft(s) stored in Gmail"
 
         self.gmail_drafts_count_label.setToolTip(tooltip)
-        self.gmail_drafts_button.setToolTip(tooltip)
 
     def _refresh_gmail_draft_count(self):
-
         if not self.gmail_connection_page.connected:
             self._set_gmail_draft_count("—")
             return
@@ -905,7 +985,6 @@ class MainWindow(QMainWindow):
             self.gmail_count_worker is not None
             and self.gmail_count_worker.isRunning()
         ):
-
             self.gmail_count_refresh_pending = True
             return
 
@@ -922,11 +1001,9 @@ class MainWindow(QMainWindow):
         worker.operation_succeeded.connect(
             self._on_gmail_count_succeeded
         )
-
         worker.operation_failed.connect(
             self._on_gmail_count_failed
         )
-
         worker.finished.connect(
             self._on_gmail_count_finished
         )
@@ -934,7 +1011,6 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_gmail_count_succeeded(self, operation, result):
-
         if operation != "count_drafts":
             return
 
@@ -953,22 +1029,18 @@ class MainWindow(QMainWindow):
         self._set_gmail_draft_count(result)
 
     def _on_gmail_count_failed(self, operation, error_message):
-
         if operation != "count_drafts":
             return
 
         print(
             f"Gmail draft count failed: {error_message}"
         )
-
         self._set_gmail_draft_count("!")
 
     def _on_gmail_count_finished(self):
-
         self.gmail_count_worker = None
 
         if self.gmail_count_refresh_pending:
-
             self.gmail_count_refresh_pending = False
 
             if self.gmail_connection_page.connected:
@@ -986,9 +1058,7 @@ class MainWindow(QMainWindow):
         description,
         metadata=None,
     ):
-
         try:
-
             self.activity_logger.record(
                 action=action,
                 description=description,
@@ -1001,7 +1071,6 @@ class MainWindow(QMainWindow):
                 self._refresh_gmail_draft_count()
 
         except Exception as error:
-
             print(
                 f"Activity logging failed: {error}"
             )
@@ -1011,7 +1080,6 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def _on_university_data_changed(self):
-
         self.dashboard.refresh()
 
         if self.email_template_page:
@@ -1025,3 +1093,4 @@ class MainWindow(QMainWindow):
             self._start_university_message_sync(
                 "university directory update"
             )
+

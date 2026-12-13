@@ -2,8 +2,19 @@
 """
 Persistent storage for verified university-related Gmail messages.
 
-Stores original message content, exact university associations,
-AI classifications, and manual category corrections.
+Stores:
+- Original Gmail message content
+- Exact university associations
+- Direction-specific AI classifications
+- Manual category corrections
+
+Directions:
+- incoming
+- sent
+- draft
+
+Manual categories always take precedence for display.
+AI classification never changes university application status.
 """
 
 import json
@@ -11,27 +22,32 @@ from datetime import datetime, timezone
 
 from database import Database
 
+from services.university_email_filter import (
+    INCOMING_CATEGORIES,
+    SENT_CATEGORIES,
+    DRAFT_CATEGORIES,
+    CLASSIFICATION_CATEGORIES_BY_DIRECTION,
+)
+
 
 class UniversityMessageStore:
     """Store Gmail messages and their exact university associations."""
 
-    CATEGORIES = {
-        "Acceptance",
-        "Rejection",
-        "Waiting List",
-        "Acknowledgement",
-        "Information Requested",
-        "Eligibility",
-        "Funding",
-        "Program Information",
-        "Follow-up Required",
-        "Other",
-        "Unclear",
+    DIRECTIONS = ("incoming", "sent", "draft")
+
+    CATEGORIES_BY_DIRECTION = {
+        "incoming": INCOMING_CATEGORIES,
+        "sent": SENT_CATEGORIES,
+        "draft": DRAFT_CATEGORIES,
     }
 
     def __init__(self, database=None):
         self.database = database or Database()
         self._initialize_tables()
+
+    # ---------------------------------------------------------
+    # DATABASE INITIALIZATION
+    # ---------------------------------------------------------
 
     def _initialize_tables(self):
         with self.database.connect() as connection:
@@ -85,30 +101,35 @@ class UniversityMessageStore:
                 )
             """)
 
-            connection.execute("""
+            indexes = (
+                """
                 CREATE INDEX IF NOT EXISTS idx_gmail_messages_direction
                 ON gmail_messages(direction)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS idx_gmail_messages_internal_date
                 ON gmail_messages(internal_date)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS idx_gmail_messages_thread
                 ON gmail_messages(gmail_thread_id)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS idx_gmail_message_university
                 ON gmail_message_universities(university_id)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS idx_gmail_messages_ai_category
                 ON gmail_messages(ai_category)
-            """)
+                """,
+            )
+
+            for statement in indexes:
+                connection.execute(statement)
+
+    # ---------------------------------------------------------
+    # HELPERS
+    # ---------------------------------------------------------
 
     @staticmethod
     def _timestamp():
@@ -126,12 +147,33 @@ class UniversityMessageStore:
         except (TypeError, ValueError):
             return json.dumps(default)
 
+    @staticmethod
+    def _normalize_direction(direction):
+        normalized = str(direction or "").strip().lower()
+
+        if normalized not in UniversityMessageStore.DIRECTIONS:
+            raise ValueError(
+                "direction must be 'incoming', 'sent', or 'draft'."
+            )
+
+        return normalized
+
+    @classmethod
+    def _categories_for_direction(cls, direction):
+        return cls.CATEGORIES_BY_DIRECTION[
+            cls._normalize_direction(direction)
+        ]
+
+    # ---------------------------------------------------------
+    # SAVE SYNCHRONIZED MESSAGES
+    # ---------------------------------------------------------
+
     def save_messages(self, messages):
         """
         Insert or update verified messages in one transaction.
 
-        Existing AI classifications and manual categories are deliberately
-        preserved during subsequent Gmail synchronization.
+        Existing AI classifications and manual categories are preserved
+        during subsequent Gmail synchronization.
         """
 
         if not isinstance(messages, list):
@@ -161,7 +203,7 @@ class UniversityMessageStore:
                     message.get("direction") or ""
                 ).strip().lower()
 
-                if direction not in {"incoming", "sent", "draft"}:
+                if direction not in self.DIRECTIONS:
                     skipped_count += 1
                     continue
 
@@ -238,7 +280,7 @@ class UniversityMessageStore:
 
                 saved_count += 1
 
-                # Reconcile associations against currently verified matches.
+                # Reconcile associations against verified matches.
                 connection.execute("""
                     DELETE FROM gmail_message_universities
                     WHERE gmail_message_id = ?
@@ -280,40 +322,65 @@ class UniversityMessageStore:
             "skipped": skipped_count,
         }
 
-    def get_pending_incoming_classifications(self):
+    # ---------------------------------------------------------
+    # CLASSIFICATION QUEUE
+    # ---------------------------------------------------------
+
+    def get_pending_classifications(self, direction=None):
         """
-        Return incoming messages that still need AI classification.
+        Return messages that still require AI classification.
 
-        Sent messages and drafts are never returned.
+        If direction is None, return pending messages from all directions.
 
-        Messages with an existing AI category or manual category are
-        excluded, preventing repeated classification and protecting
-        human corrections.
+        Messages with an existing AI or manual category are excluded.
+        """
+
+        parameters = []
+
+        query = """
+            SELECT
+                gmail_message_id,
+                direction,
+                subject,
+                body,
+                snippet,
+                ai_category,
+                manual_category
+            FROM gmail_messages
+            WHERE ai_category IS NULL
+              AND manual_category IS NULL
+        """
+
+        if direction is not None:
+            normalized = self._normalize_direction(direction)
+            query += " AND direction = ?"
+            parameters.append(normalized)
+
+        query += """
+            ORDER BY
+                CASE
+                    WHEN internal_date IS NULL THEN 1
+                    ELSE 0
+                END,
+                internal_date DESC,
+                id DESC
         """
 
         with self.database.connect() as connection:
-            rows = connection.execute("""
-                SELECT
-                    gmail_message_id,
-                    subject,
-                    body,
-                    snippet,
-                    ai_category,
-                    manual_category
-                FROM gmail_messages
-                WHERE direction = 'incoming'
-                  AND ai_category IS NULL
-                  AND manual_category IS NULL
-                ORDER BY
-                    CASE
-                        WHEN internal_date IS NULL THEN 1
-                        ELSE 0
-                    END,
-                    internal_date DESC,
-                    id DESC
-            """).fetchall()
+            rows = connection.execute(
+                query,
+                parameters,
+            ).fetchall()
 
         return [dict(row) for row in rows]
+
+    def get_pending_incoming_classifications(self):
+        """Backward-compatible incoming-only queue."""
+        return self.get_pending_classifications("incoming")
+
+    # ---------------------------------------------------------
+    # SAVE AI CLASSIFICATION
+    # ---------------------------------------------------------
 
     def save_ai_classification(
         self,
@@ -321,12 +388,13 @@ class UniversityMessageStore:
         category,
         confidence,
         rationale,
+        direction="incoming",
     ):
         """
-        Save an AI classification without overwriting manual corrections.
+        Save an AI classification for the specified direction.
 
-        Returns True only when the classification was applied to an
-        incoming message that still had no AI or manual category.
+        The update is conditional: an existing AI classification or
+        manual correction is never overwritten.
         """
 
         message_id = str(gmail_message_id or "").strip()
@@ -334,10 +402,13 @@ class UniversityMessageStore:
         if not message_id:
             raise ValueError("A Gmail message ID is required.")
 
+        direction = self._normalize_direction(direction)
         category = str(category or "").strip()
 
-        if category not in self.CATEGORIES:
-            category = "Unclear"
+        if category not in self._categories_for_direction(direction):
+            raise ValueError(
+                f"Unsupported category '{category}' for {direction} email."
+            )
 
         try:
             confidence = float(confidence)
@@ -355,7 +426,7 @@ class UniversityMessageStore:
                     ai_confidence = ?,
                     ai_rationale = ?
                 WHERE gmail_message_id = ?
-                  AND direction = 'incoming'
+                  AND direction = ?
                   AND ai_category IS NULL
                   AND manual_category IS NULL
             """, (
@@ -363,9 +434,14 @@ class UniversityMessageStore:
                 confidence,
                 rationale,
                 message_id,
+                direction,
             ))
 
             return cursor.rowcount == 1
+
+    # ---------------------------------------------------------
+    # MANUAL CATEGORY CORRECTION
+    # ---------------------------------------------------------
 
     def set_manual_category(
         self,
@@ -375,8 +451,8 @@ class UniversityMessageStore:
         """
         Set or clear a user's manual category correction.
 
-        Pass None or an empty string to clear the manual category.
-        The original AI classification is retained for reference.
+        The allowed category is determined by the message direction.
+        The original AI classification is retained for audit purposes.
         """
 
         message_id = str(gmail_message_id or "").strip()
@@ -384,18 +460,34 @@ class UniversityMessageStore:
         if not message_id:
             raise ValueError("A Gmail message ID is required.")
 
-        if category is None or not str(category).strip():
-            normalized_category = None
-        else:
-            normalized_category = str(category).strip()
+        with self.database.connect() as connection:
+            row = connection.execute("""
+                SELECT direction
+                FROM gmail_messages
+                WHERE gmail_message_id = ?
+            """, (message_id,)).fetchone()
 
-            if normalized_category not in self.CATEGORIES:
+            if row is None:
                 raise ValueError(
-                    f"Unsupported email category: {normalized_category}"
+                    f"Gmail message not found: {message_id}"
                 )
 
-        with self.database.connect() as connection:
-            cursor = connection.execute("""
+            direction = self._normalize_direction(row["direction"])
+
+            if category is None or not str(category).strip():
+                normalized_category = None
+            else:
+                normalized_category = str(category).strip()
+
+                if normalized_category not in (
+                    self._categories_for_direction(direction)
+                ):
+                    raise ValueError(
+                        f"Unsupported category '{normalized_category}' "
+                        f"for {direction} email."
+                    )
+
+            connection.execute("""
                 UPDATE gmail_messages
                 SET manual_category = ?
                 WHERE gmail_message_id = ?
@@ -404,24 +496,140 @@ class UniversityMessageStore:
                 message_id,
             ))
 
-            if cursor.rowcount != 1:
-                raise ValueError(
-                    f"Gmail message not found: {message_id}"
-                )
-
         return True
+
+    # ---------------------------------------------------------
+    # RETRIEVE EMAILS
+    # ---------------------------------------------------------
+
+    def get_messages(self, direction=None):
+        """
+        Retrieve stored emails for the correspondence interface.
+
+        Each message includes:
+        - Original headers and message content
+        - AI and manual classifications
+        - Effective display category
+        - Associated university names and IDs
+        """
+
+        parameters = []
+
+        query = """
+            SELECT
+                m.id,
+                m.gmail_message_id,
+                m.gmail_thread_id,
+                m.gmail_draft_id,
+                m.direction,
+                m.sender,
+                m.to_recipients,
+                m.cc_recipients,
+                m.bcc_recipients,
+                m.subject,
+                m.date_header,
+                m.internal_date,
+                m.snippet,
+                m.body,
+                m.html_body,
+                m.headers_json,
+                m.label_ids_json,
+                m.ai_category,
+                m.ai_confidence,
+                m.ai_rationale,
+                m.manual_category,
+                m.first_seen_at,
+                m.last_synced_at,
+                (
+                    SELECT GROUP_CONCAT(u.name, ', ')
+                    FROM gmail_message_universities AS mu
+                    JOIN universities AS u
+                      ON u.id = mu.university_id
+                    WHERE mu.gmail_message_id = m.gmail_message_id
+                ) AS university_names,
+                (
+                    SELECT GROUP_CONCAT(u.id, ',')
+                    FROM gmail_message_universities AS mu
+                    JOIN universities AS u
+                      ON u.id = mu.university_id
+                    WHERE mu.gmail_message_id = m.gmail_message_id
+                ) AS university_ids
+            FROM gmail_messages AS m
+        """
+
+        if direction is not None:
+            normalized = self._normalize_direction(direction)
+            query += " WHERE m.direction = ?"
+            parameters.append(normalized)
+
+        query += """
+            ORDER BY
+                CASE
+                    WHEN m.internal_date IS NULL THEN 1
+                    ELSE 0
+                END,
+                m.internal_date DESC,
+                m.id DESC
+        """
+
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                query,
+                parameters,
+            ).fetchall()
+
+        messages = []
+
+        for row in rows:
+            message = dict(row)
+
+            message["display_category"] = (
+                message.get("manual_category")
+                or message.get("ai_category")
+            )
+
+            try:
+                message["headers"] = json.loads(
+                    message.pop("headers_json") or "{}"
+                )
+            except (TypeError, ValueError):
+                message["headers"] = {}
+
+            try:
+                message["label_ids"] = json.loads(
+                    message.pop("label_ids_json") or "[]"
+                )
+            except (TypeError, ValueError):
+                message["label_ids"] = []
+
+            messages.append(message)
+
+        return messages
+
+    def get_message(self, gmail_message_id):
+        """Retrieve one complete stored message."""
+        message_id = str(gmail_message_id or "").strip()
+
+        if not message_id:
+            raise ValueError("A Gmail message ID is required.")
+
+        for message in self.get_messages():
+            if message["gmail_message_id"] == message_id:
+                return message
+
+        return None
 
     def get_message_category(self, gmail_message_id):
         """
-        Return both AI and manual categories.
+        Return AI and manual categories.
 
-        The manual category takes precedence for display. The original
-        AI result remains available for audit and comparison.
+        Manual category takes precedence for display.
         """
 
         with self.database.connect() as connection:
             row = connection.execute("""
                 SELECT
+                    direction,
                     ai_category,
                     ai_confidence,
                     ai_rationale,
@@ -437,7 +645,8 @@ class UniversityMessageStore:
 
         result = dict(row)
         result["display_category"] = (
-            result["manual_category"] or result["ai_category"]
+            result["manual_category"]
+            or result["ai_category"]
         )
 
         return result

@@ -15,7 +15,7 @@ from PySide6.QtCore import QThread, Signal
 from database import Database
 from services.gmail_client import GmailClient
 from services.ollama_client import OllamaClient
-from services.university_email_filter import classify_incoming_message
+from services.university_email_filter import classify_message
 from services.university_gmail_sync import retrieve_university_messages
 from services.university_message_store import UniversityMessageStore
 
@@ -29,6 +29,7 @@ class GmailWorker(QThread):
         "get_draft",
         "create_draft",
         "delete_draft",
+        "send_draft",
         "count_drafts",
         "sync_university_messages",
     )
@@ -60,6 +61,7 @@ class GmailWorker(QThread):
                 "get_draft": self._get_draft,
                 "create_draft": self._create_draft,
                 "delete_draft": self._delete_draft,
+                "send_draft": self._send_draft,
                 "count_drafts": self._count_drafts,
                 "sync_university_messages": self._sync_university_messages,
             }
@@ -135,6 +137,17 @@ class GmailWorker(QThread):
 
         return client.delete_draft(draft_id)
 
+    def _send_draft(self, client):
+        """Send the selected existing Gmail draft."""
+        self._validate_arguments({"draft_id"})
+
+        draft_id = self.arguments.get("draft_id")
+
+        if not isinstance(draft_id, str) or not draft_id.strip():
+            raise ValueError("A valid Gmail draft ID is required.")
+
+        return client.send_draft(draft_id.strip())
+
     def _count_drafts(self, client):
         self._validate_arguments(set())
         return client.count_drafts()
@@ -143,15 +156,8 @@ class GmailWorker(QThread):
         """
         Retrieve, verify, persist, and classify university-related messages.
 
-        Retrieval performs exact-address verification. Only verified
-        incoming messages are eligible for AI classification.
-
-        Classification is performed only when ai_category is NULL and
-        manual_category is NULL. Existing classifications are preserved.
-
         This operation never modifies university application statuses.
         """
-
         self._validate_arguments({
             "max_results_per_query",
             "classification_model",
@@ -199,7 +205,6 @@ class GmailWorker(QThread):
         )
 
         store = UniversityMessageStore(database)
-
         storage_result = store.save_messages(messages)
 
         print(
@@ -221,44 +226,97 @@ class GmailWorker(QThread):
             f"{classification_result['remaining']} awaiting classification."
         )
 
-        # Preserve the existing MainWindow result contract.
+        for direction, counts in classification_result["by_direction"].items():
+            print(
+                f"  {direction.capitalize()}: "
+                f"{counts['classified']} classified, "
+                f"{counts['failed']} failed, "
+                f"{counts['remaining']} remaining."
+            )
+
         return messages
 
     def _classify_pending_messages(
         self,
         store: UniversityMessageStore,
         model_name: str,
-    ) -> dict[str, int]:
-        """
-        Classify previously unclassified incoming messages.
+    ) -> dict[str, Any]:
+        """Classify pending incoming, sent, and draft messages."""
 
-        A classification failure does not invalidate successful Gmail
-        retrieval or persistence. Failed records remain unclassified
-        and can be retried during a later synchronization.
-        """
+        directions = ("incoming", "sent", "draft")
+        pending_messages = store.get_pending_classifications()
 
-        pending_messages = store.get_pending_incoming_classifications()
+        by_direction = {
+            direction: {
+                "classified": 0,
+                "failed": 0,
+                "remaining": 0,
+            }
+            for direction in directions
+        }
 
         if not pending_messages:
             return {
                 "classified": 0,
                 "failed": 0,
                 "remaining": 0,
+                "by_direction": by_direction,
             }
 
         ollama = OllamaClient(model=model_name)
+
+        try:
+            ollama.ensure_model_loaded()
+
+        except Exception as error:
+            print(
+                "Ollama model could not be loaded. "
+                f"Classification postponed: {error}"
+            )
+
+            for message in pending_messages:
+                direction = message.get("direction")
+
+                if direction in by_direction:
+                    by_direction[direction]["failed"] += 1
+
+            remaining_messages = store.get_pending_classifications()
+
+            for message in remaining_messages:
+                direction = message.get("direction")
+
+                if direction in by_direction:
+                    by_direction[direction]["remaining"] += 1
+
+            return {
+                "classified": 0,
+                "failed": len(pending_messages),
+                "remaining": len(remaining_messages),
+                "by_direction": by_direction,
+            }
 
         classified = 0
         failed = 0
 
         for message in pending_messages:
             message_id = message["gmail_message_id"]
+            direction = message.get("direction")
+
+            if direction not in by_direction:
+                failed += 1
+                print(
+                    f"Classification skipped: unsupported direction "
+                    f"for message {message_id}."
+                )
+                continue
 
             subject = message.get("subject") or ""
             body = message.get("body") or message.get("snippet") or ""
 
             if not body.strip():
                 failed += 1
+                by_direction[direction]["failed"] += 1
+
                 print(
                     "Classification skipped: "
                     f"message {message_id} has no usable body."
@@ -266,10 +324,11 @@ class GmailWorker(QThread):
                 continue
 
             try:
-                result = classify_incoming_message(
+                result = classify_message(
                     ollama_client=ollama,
                     subject=subject,
                     body=body,
+                    direction=direction,
                 )
 
                 saved = store.save_ai_classification(
@@ -277,13 +336,14 @@ class GmailWorker(QThread):
                     category=result["category"],
                     confidence=result["confidence"],
                     rationale=result["rationale"],
+                    direction=direction,
                 )
 
                 if saved:
                     classified += 1
+                    by_direction[direction]["classified"] += 1
+
                 else:
-                    # A manual category or another completed classification
-                    # may have been saved before this update.
                     print(
                         "Classification result not applied: "
                         f"message {message_id} was already classified "
@@ -292,17 +352,26 @@ class GmailWorker(QThread):
 
             except Exception as error:
                 failed += 1
+                by_direction[direction]["failed"] += 1
+
                 print(
                     "AI classification failed for "
-                    f"message {message_id}: {error}"
+                    f"{direction} message {message_id}: {error}"
                 )
 
-        remaining = len(store.get_pending_incoming_classifications())
+        remaining_messages = store.get_pending_classifications()
+
+        for message in remaining_messages:
+            direction = message.get("direction")
+
+            if direction in by_direction:
+                by_direction[direction]["remaining"] += 1
 
         return {
             "classified": classified,
             "failed": failed,
-            "remaining": remaining,
+            "remaining": len(remaining_messages),
+            "by_direction": by_direction,
         }
 
     def _validate_arguments(self, allowed: set[str]) -> None:

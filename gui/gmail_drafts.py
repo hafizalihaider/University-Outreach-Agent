@@ -4,11 +4,19 @@ Gmail Drafts page for University Outreach Agent.
 
 Displays actual Gmail drafts. Gmail is the source of truth.
 All Gmail operations execute in background workers.
+
+Sending a draft:
+1. Requires explicit user confirmation.
+2. Sends the existing Gmail draft.
+3. Updates the associated university only after Gmail confirms success.
+4. Never retries a send because of a local database failure.
 """
 
 from __future__ import annotations
-from gui.app_dialogs import AppConfirmationDialog
+
 from typing import Any
+
+from gui.app_dialogs import AppConfirmationDialog
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -45,7 +53,11 @@ class GmailDraftsPage(QWidget):
         self.drafts: list[dict[str, Any]] = []
         self.current_draft: dict[str, Any] | None = None
         self.workers = []
+
         self._loading_preview_id = None
+        self._pending_delete_id = None
+        self._pending_send_context = None
+        self._refresh_after_send = False
 
         self._build_ui()
 
@@ -56,8 +68,6 @@ class GmailDraftsPage(QWidget):
     def _label(self, text, object_name=None):
         label = QLabel(text)
         label.setWordWrap(True)
-
-        # Prevent QLabel from painting an opaque background.
         label.setAutoFillBackground(False)
         label.setAttribute(
             Qt.WidgetAttribute.WA_TranslucentBackground,
@@ -97,9 +107,7 @@ class GmailDraftsPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(16)
 
-        # -----------------------------------------------------
-        # TOP TOOLBAR
-        # -----------------------------------------------------
+        # TOOLBAR
 
         toolbar_panel = self._panel()
         toolbar_layout = QVBoxLayout(toolbar_panel)
@@ -115,7 +123,7 @@ class GmailDraftsPage(QWidget):
         heading.setStyleSheet("font-size: 20px; font-weight: 800;")
 
         description = self._label(
-            "Review and manage drafts saved in your connected Gmail account.",
+            "Review, send, and manage drafts saved in your connected Gmail account.",
             "SectionDescription",
         )
 
@@ -141,7 +149,6 @@ class GmailDraftsPage(QWidget):
         """)
 
         heading_row.addWidget(self.count_label)
-
         toolbar_layout.addLayout(heading_row)
 
         search_row = QHBoxLayout()
@@ -167,9 +174,7 @@ class GmailDraftsPage(QWidget):
         toolbar_layout.addLayout(search_row)
         root.addWidget(toolbar_panel)
 
-        # -----------------------------------------------------
         # STATUS
-        # -----------------------------------------------------
 
         status_row = QHBoxLayout()
 
@@ -188,18 +193,14 @@ class GmailDraftsPage(QWidget):
 
         root.addLayout(status_row)
 
-        # -----------------------------------------------------
-        # MAIN SPLIT VIEW
-        # -----------------------------------------------------
+        # MAIN SPLITTER
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setObjectName("GmailDraftsSplitter")
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(8)
 
-        # -----------------------------------------------------
         # LEFT: DRAFT LIST
-        # -----------------------------------------------------
 
         list_panel = self._panel()
         list_layout = QVBoxLayout(list_panel)
@@ -312,9 +313,7 @@ class GmailDraftsPage(QWidget):
 
         splitter.addWidget(list_panel)
 
-        # -----------------------------------------------------
         # RIGHT: PREVIEW
-        # -----------------------------------------------------
 
         preview_panel = self._panel()
         preview_layout = QVBoxLayout(preview_panel)
@@ -380,11 +379,7 @@ class GmailDraftsPage(QWidget):
             self._label("LAST SAVED", "MetricTitle")
         )
 
-        self.date_label = self._label(
-            "—",
-            "SecondaryText",
-        )
-
+        self.date_label = self._label("—", "SecondaryText")
         preview_layout.addWidget(self.date_label)
 
         separator = QFrame()
@@ -394,8 +389,9 @@ class GmailDraftsPage(QWidget):
         )
         preview_layout.addWidget(separator)
 
-        body_heading = self._label("MESSAGE BODY", "MetricTitle")
-        preview_layout.addWidget(body_heading)
+        preview_layout.addWidget(
+            self._label("MESSAGE BODY", "MetricTitle")
+        )
 
         self.body_preview = QTextEdit()
         self.body_preview.setObjectName("GmailDraftBodyPreview")
@@ -417,9 +413,7 @@ class GmailDraftsPage(QWidget):
 
         preview_layout.addWidget(self.body_preview, 1)
 
-        # -----------------------------------------------------
         # ACTIONS
-        # -----------------------------------------------------
 
         action_row = QHBoxLayout()
         action_row.setSpacing(9)
@@ -433,8 +427,18 @@ class GmailDraftsPage(QWidget):
             self._delete_selected_draft
         )
 
+        self.send_button = self._button(
+            "Send Email",
+            "PrimaryButton",
+        )
+        self.send_button.setEnabled(False)
+        self.send_button.clicked.connect(
+            self._send_selected_draft
+        )
+
         action_row.addWidget(self.delete_button)
         action_row.addStretch()
+        action_row.addWidget(self.send_button)
 
         preview_layout.addLayout(action_row)
 
@@ -453,7 +457,7 @@ class GmailDraftsPage(QWidget):
         arguments: dict[str, Any] | None = None,
     ):
         if self.workers:
-            return
+            return False
 
         worker = self.GmailWorker(
             operation,
@@ -475,16 +479,34 @@ class GmailDraftsPage(QWidget):
         self._set_busy(True)
         worker.start()
 
+        return True
+
     def _release_worker(self, worker):
         if worker in self.workers:
             self.workers.remove(worker)
 
         self._set_busy(bool(self.workers))
 
+        # Gmail has already confirmed the send. Refresh only after
+        # the worker has finished and released the busy state.
+        if not self.workers and self._refresh_after_send:
+            self._refresh_after_send = False
+            self.refresh()
+
     def _set_busy(self, busy: bool):
         self.refresh_button.setEnabled(not busy)
         self.search_input.setEnabled(not busy)
         self.drafts_table.setEnabled(not busy)
+
+        self.delete_button.setEnabled(
+            not busy and self.current_draft is not None
+        )
+
+        self.send_button.setEnabled(
+            not busy
+            and self.current_draft is not None
+            and bool(self.current_draft.get("body"))
+        )
 
         if busy:
             self.status_dot.setStyleSheet(
@@ -497,6 +519,45 @@ class GmailDraftsPage(QWidget):
             self.status_dot.setStyleSheet(
                 "color: #65C7D9; font-size: 11px; background: transparent;"
             )
+
+    # ---------------------------------------------------------
+    # DATABASE INTEGRATION
+    # ---------------------------------------------------------
+
+    def _get_database(self):
+        """
+        Return the shared database instance when supplied.
+
+        The page is also usable when MainWindow constructs it without
+        passing a database instance.
+        """
+        if self.database is not None:
+            return self.database
+
+        from database import Database
+
+        self.database = Database()
+        return self.database
+
+    def _record_successful_send(
+        self,
+        draft_id: str,
+        message_id: str,
+        recipient: str,
+    ):
+        """
+        Record a Gmail-confirmed send and update the matching university.
+
+        A database failure must never be interpreted as a Gmail send
+        failure. Gmail has already completed the consequential action.
+        """
+        database = self._get_database()
+
+        return database.record_gmail_draft_sent(
+            gmail_draft_id=draft_id,
+            gmail_message_id=message_id,
+            recipient=recipient,
+        )
 
     # ---------------------------------------------------------
     # LOAD AND REFRESH
@@ -533,15 +594,28 @@ class GmailDraftsPage(QWidget):
 
             self._show_preview(result)
 
+            for index, draft in enumerate(self.drafts):
+                if draft.get("id") == result.get("id"):
+                    self.drafts[index] = result
+                    break
+
+            self._loading_preview_id = None
+
+            self.status_label.setText(
+                "Complete email loaded from Gmail."
+            )
+
         elif operation == "delete_draft":
-            deleted_id = self.current_draft.get("id") if self.current_draft else None
+            deleted_id = self._pending_delete_id
 
             self.drafts = [
                 draft for draft in self.drafts
                 if draft.get("id") != deleted_id
             ]
 
+            self._pending_delete_id = None
             self.current_draft = None
+
             self._populate_table()
             self._clear_preview()
 
@@ -555,11 +629,147 @@ class GmailDraftsPage(QWidget):
                 {"gmail_draft_id": deleted_id},
             )
 
+        elif operation == "send_draft":
+            self._handle_successful_send(result)
+
         elif operation == "create_draft":
             self.status_label.setText(
                 "Draft created in Gmail. Refreshing draft list..."
             )
-            self.refresh()
+            self._refresh_after_send = True
+
+    def _handle_successful_send(self, result):
+        """
+        Handle Gmail's successful send response.
+
+        This method must not send the email again. It only records the
+        already-completed send in the local database.
+        """
+        if not isinstance(result, dict) or not result.get("success"):
+            self.status_label.setText(
+                "Gmail did not confirm that the draft was sent. "
+                "Refresh Gmail to verify its status."
+            )
+            self._pending_send_context = None
+            return
+
+        sent_draft_id = result.get("draft_id")
+        sent_message_id = result.get("message_id")
+
+        context = self._pending_send_context or {}
+        recipient = context.get("recipient", "")
+        subject = context.get("subject", "(No subject)")
+
+        # Gmail has confirmed success. Remove it from the local view
+        # regardless of whether the local database update succeeds.
+        self.drafts = [
+            draft for draft in self.drafts
+            if draft.get("id") != sent_draft_id
+        ]
+
+        self.current_draft = None
+        self._populate_table()
+        self._clear_preview()
+
+        self._pending_send_context = None
+        self._refresh_after_send = True
+
+        if not sent_message_id:
+            self.status_label.setText(
+                "Gmail reported a successful send but returned no message ID. "
+                "The university status was not updated."
+            )
+            return
+
+        try:
+            database_result = self._record_successful_send(
+                draft_id=sent_draft_id,
+                message_id=sent_message_id,
+                recipient=recipient,
+            )
+
+            if not isinstance(database_result, dict):
+                raise RuntimeError(
+                    "The database returned an invalid send-record result."
+                )
+
+            if database_result.get("success"):
+                university_name = database_result.get(
+                    "university_name"
+                )
+                status = database_result.get("status")
+                status_updated = database_result.get(
+                    "status_updated",
+                    False,
+                )
+
+                if university_name:
+                    if status_updated:
+                        self.status_label.setText(
+                            f"Email sent successfully to {university_name}. "
+                            f"University status updated to {status}."
+                        )
+                    else:
+                        self.status_label.setText(
+                            f"Email sent successfully to {university_name}. "
+                            f"Existing university status preserved: {status}."
+                        )
+                else:
+                    self.status_label.setText(
+                        "Gmail confirmed that the email was sent and "
+                        "the send was recorded."
+                    )
+
+                # record_gmail_draft_sent() already wrote the Email Sent
+                # activity record. Do not emit another event for the
+                # same successful send.
+                return
+
+            reason = database_result.get(
+                "reason",
+                "No unique university association was found.",
+            )
+
+            self.status_label.setText(
+                "Email sent successfully through Gmail, but the university "
+                f"status was not updated: {reason}"
+            )
+
+            # The Gmail action succeeded, but no university activity
+            # could be recorded by record_gmail_draft_sent().
+            self.activity_requested.emit(
+                "Gmail Draft Sent",
+                "Gmail confirmed that a draft was sent. "
+                "No unique university record could be updated.",
+                {
+                    "gmail_draft_id": sent_draft_id,
+                    "gmail_message_id": sent_message_id,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "database_result": database_result,
+                },
+            )
+
+        except Exception as error:
+            # Never retry sending here. The email is already sent.
+            self.status_label.setText(
+                "Gmail confirmed that the email was sent, but the local "
+                "university status update failed. Do not resend this email. "
+                f"Database error: {type(error).__name__}: {error}"
+            )
+
+            self.activity_requested.emit(
+                "Gmail Draft Sent",
+                "Gmail confirmed a successful send, but the local database "
+                "could not record the university status update.",
+                {
+                    "gmail_draft_id": sent_draft_id,
+                    "gmail_message_id": sent_message_id,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "database_error": str(error),
+                },
+            )
 
     def _on_operation_failed(self, operation, error_message):
         self._loading_preview_id = None
@@ -570,6 +780,13 @@ class GmailDraftsPage(QWidget):
 
         if operation == "get_draft" and self.current_draft:
             self._show_preview(self.current_draft)
+
+        elif operation == "send_draft":
+            self._pending_send_context = None
+            self.status_label.setText(
+                "Sending failed. The draft has not been removed. "
+                f"Gmail error: {error_message}"
+            )
 
     # ---------------------------------------------------------
     # DRAFT TABLE
@@ -604,9 +821,7 @@ class GmailDraftsPage(QWidget):
             values = [recipient, subject, date]
 
             for column, value in enumerate(values):
-                display_value = str(value or "—")
-
-                item = QTableWidgetItem(display_value)
+                item = QTableWidgetItem(str(value or "—"))
                 item.setData(
                     Qt.ItemDataRole.UserRole,
                     draft.get("id"),
@@ -653,6 +868,7 @@ class GmailDraftsPage(QWidget):
         if not selected:
             self.current_draft = None
             self.delete_button.setEnabled(False)
+            self.send_button.setEnabled(False)
             return
 
         row = selected[0].row()
@@ -675,13 +891,13 @@ class GmailDraftsPage(QWidget):
             return
 
         self.current_draft = draft
-        self.delete_button.setEnabled(True)
+        self.delete_button.setEnabled(not self.workers)
+        self.send_button.setEnabled(
+            not self.workers and bool(draft.get("body"))
+        )
 
-        # Display available information immediately.
         self._show_preview(draft)
 
-        # Retrieve the complete draft from Gmail.
-        # The list operation may contain only a snippet.
         if (
             draft_id
             and draft_id != self._loading_preview_id
@@ -725,19 +941,19 @@ class GmailDraftsPage(QWidget):
         )
 
         body = draft.get("body") or draft.get("snippet") or ""
-
         self.body_preview.setPlainText(str(body))
 
         self.preview_badge.setText("GMAIL DRAFT")
-        self.delete_button.setEnabled(True)
+        self.delete_button.setEnabled(not self.workers)
+        self.send_button.setEnabled(
+            not self.workers and bool(draft.get("body"))
+        )
 
     def _clear_preview(self):
         self.current_draft = None
         self._loading_preview_id = None
 
-        self.recipient_label.setText(
-            "No recipient selected."
-        )
+        self.recipient_label.setText("No recipient selected.")
         self.subject_label.setText(
             "Select a draft to view its subject."
         )
@@ -747,6 +963,83 @@ class GmailDraftsPage(QWidget):
 
         self.preview_badge.setText("NOT SELECTED")
         self.delete_button.setEnabled(False)
+        self.send_button.setEnabled(False)
+
+    # ---------------------------------------------------------
+    # SEND
+    # ---------------------------------------------------------
+
+    def _send_selected_draft(self):
+        if not self.current_draft or self.workers:
+            return
+
+        draft = self.current_draft
+        draft_id = draft.get("id")
+
+        if not draft_id:
+            return
+
+        # Do not send a draft based only on a truncated snippet.
+        if not draft.get("body"):
+            self.status_label.setText(
+                "The complete email has not loaded. "
+                "Refresh the draft preview before sending."
+            )
+
+            if not self._loading_preview_id:
+                self._loading_preview_id = draft_id
+                self._run_worker(
+                    "get_draft",
+                    {"draft_id": draft_id},
+                )
+
+            return
+
+        recipient = str(draft.get("to") or "").strip()
+        subject = str(draft.get("subject") or "(No subject)").strip()
+
+        if not recipient:
+            self.status_label.setText(
+                "Cannot send this draft: no recipient was found."
+            )
+            return
+
+        details = (
+            f"Recipient: {recipient}\n"
+            f"Subject: {subject}"
+        )
+
+        confirmation = AppConfirmationDialog(
+            title="Send Email",
+            message=(
+                "You are about to send this email from your connected "
+                "Gmail account. This action cannot be undone."
+            ),
+            confirm_text="Send Email",
+            cancel_text="Cancel",
+            danger=False,
+            parent=self,
+            details=details,
+        )
+
+        if confirmation.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        # Save stable send context before starting the worker.
+        # The selected row may change while the worker is running.
+        self._pending_send_context = {
+            "draft_id": draft_id,
+            "recipient": recipient,
+            "subject": subject,
+        }
+
+        started = self._run_worker(
+            "send_draft",
+            {"draft_id": draft_id},
+        )
+
+        if not started:
+            self._pending_send_context = None
 
     # ---------------------------------------------------------
     # DELETE
@@ -778,6 +1071,8 @@ class GmailDraftsPage(QWidget):
 
         if confirmation.exec() != QDialog.DialogCode.Accepted:
             return
+
+        self._pending_delete_id = draft_id
 
         self._run_worker(
             "delete_draft",

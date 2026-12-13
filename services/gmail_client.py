@@ -855,3 +855,50 @@ class GmailClient:
                 f"Could not delete Gmail draft: "
                 f"{type(error).__name__}: {error}"
             ) from error
+
+    # -----------------------------------------------------
+    # SEND DRAFT
+    # -----------------------------------------------------
+
+    def send_draft(self, draft_id):
+        """
+        Send an existing Gmail draft using its original draft ID.
+
+        Gmail removes the draft after a successful send and returns
+        the sent message resource.
+        """
+        if not draft_id or not str(draft_id).strip():
+            raise ValueError("A Gmail draft ID is required.")
+
+        try:
+            response = (
+                self._get_service()
+                .users()
+                .drafts()
+                .send(
+                    userId="me",
+                    body={"id": draft_id},
+                )
+                .execute()
+            )
+
+            if not response or not response.get("id"):
+                raise GmailConnectionError(
+                    "Gmail did not return a valid sent message ID."
+                )
+
+            return {
+                "success": True,
+                "draft_id": draft_id,
+                "message_id": response.get("id"),
+                "thread_id": response.get("threadId"),
+            }
+
+        except GmailConnectionError:
+            raise
+
+        except Exception as error:
+            raise GmailConnectionError(
+                f"Could not send Gmail draft: "
+                f"{type(error).__name__}: {error}"
+            ) from error

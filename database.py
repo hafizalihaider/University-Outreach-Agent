@@ -721,6 +721,227 @@ class Database:
 
             return True
 
+
+    # ---------------------------------------------------------
+    # CONFIRMED GMAIL SEND -> UNIVERSITY STATUS
+    # ---------------------------------------------------------
+
+    def record_gmail_draft_sent(
+        self,
+        gmail_draft_id,
+        gmail_message_id,
+        recipient=""
+    ):
+        """
+        Record a Gmail-confirmed send against exactly one university.
+
+        Association priority:
+        1. Existing local Gmail draft synchronization mapping.
+        2. Exact recipient-email match against active universities.
+
+        Only early application statuses are changed to Sent.
+        Later statuses are never overwritten.
+
+        Returns a result dictionary describing the outcome.
+        """
+        gmail_draft_id = str(gmail_draft_id or "").strip()
+        gmail_message_id = str(gmail_message_id or "").strip()
+        recipient = str(recipient or "").strip()
+
+        if not gmail_message_id:
+            raise ValueError("A confirmed Gmail message ID is required.")
+
+        if not gmail_draft_id and not recipient:
+            raise ValueError(
+                "A Gmail draft ID or recipient is required."
+            )
+
+        from email.utils import getaddresses
+
+        timestamp = local_timestamp()
+
+        with self.connect() as connection:
+
+            # Prevent duplicate processing of the same sent message.
+            duplicate = connection.execute("""
+                SELECT id, university_id
+                FROM activity_history
+                WHERE event_type = 'Email Sent'
+                  AND gmail_message_id = ?
+            """, (gmail_message_id,)).fetchone()
+
+            if duplicate:
+                university = connection.execute("""
+                    SELECT university_name, current_status
+                    FROM universities
+                    WHERE id = ?
+                """, (duplicate["university_id"],)).fetchone()
+
+                return {
+                    "success": True,
+                    "duplicate": True,
+                    "university_id": duplicate["university_id"],
+                    "university_name": (
+                        university["university_name"]
+                        if university else None
+                    ),
+                    "status": (
+                        university["current_status"]
+                        if university else None
+                    ),
+                    "reason": "This sent message was already recorded."
+                }
+
+            university_id = None
+            association_method = None
+
+            # Priority 1: Match the original local Gmail draft.
+            if gmail_draft_id:
+                mapped_rows = connection.execute("""
+                    SELECT DISTINCT
+                        d.university_id,
+                        u.university_name
+                    FROM gmail_draft_sync AS s
+                    JOIN generated_email_drafts AS d
+                        ON d.id = s.local_draft_id
+                    JOIN universities AS u
+                        ON u.id = d.university_id
+                    WHERE s.gmail_draft_id = ?
+                      AND u.archived_at IS NULL
+                """, (gmail_draft_id,)).fetchall()
+
+                if len(mapped_rows) == 1:
+                    university_id = mapped_rows[0]["university_id"]
+                    association_method = "Gmail draft mapping"
+
+                elif len(mapped_rows) > 1:
+                    return {
+                        "success": False,
+                        "reason": (
+                            "The Gmail draft is associated with "
+                            "multiple universities."
+                        )
+                    }
+
+            # Priority 2: Exact recipient-email matching.
+            if university_id is None:
+                addresses = {
+                    address.strip().lower()
+                    for _, address in getaddresses([recipient])
+                    if address.strip()
+                }
+
+                if not addresses:
+                    return {
+                        "success": False,
+                        "reason": "No valid recipient email was found."
+                    }
+
+                placeholders = ",".join("?" for _ in addresses)
+
+                matched_rows = connection.execute(
+                    f"""
+                    SELECT id, university_name, email
+                    FROM universities
+                    WHERE archived_at IS NULL
+                      AND LOWER(TRIM(email)) IN ({placeholders})
+                    """,
+                    tuple(sorted(addresses))
+                ).fetchall()
+
+                if len(matched_rows) != 1:
+                    return {
+                        "success": False,
+                        "reason": (
+                            "Recipient matching did not identify "
+                            "exactly one active university."
+                        ),
+                        "matched_universities": len(matched_rows)
+                    }
+
+                university_id = matched_rows[0]["id"]
+                association_method = "Exact recipient email"
+
+            university = connection.execute("""
+                SELECT university_name, current_status
+                FROM universities
+                WHERE id = ?
+                  AND archived_at IS NULL
+            """, (university_id,)).fetchone()
+
+            if university is None:
+                return {
+                    "success": False,
+                    "reason": "The associated university is not active."
+                }
+
+            previous_status = university["current_status"]
+
+            # Never regress a university that has progressed beyond Sent.
+            update_status = previous_status in {
+                "Not Contacted",
+                "Draft Created",
+                "Approved",
+            }
+
+            if update_status:
+                connection.execute("""
+                    UPDATE universities
+                    SET current_status = 'Sent',
+                        updated_at = ?
+                    WHERE id = ?
+                      AND archived_at IS NULL
+                      AND current_status IN (
+                          'Not Contacted',
+                          'Draft Created',
+                          'Approved'
+                      )
+                """, (timestamp, university_id))
+
+                new_status = "Sent"
+            else:
+                new_status = previous_status
+
+            description = (
+                f"Email successfully sent through Gmail to "
+                f"{university['university_name']}. "
+                f"Association: {association_method}. "
+                f"Gmail message ID: {gmail_message_id}."
+            )
+
+            if update_status:
+                description += (
+                    f" Application status changed from "
+                    f"{previous_status} to Sent."
+                )
+            else:
+                description += (
+                    f" Existing application status "
+                    f"({previous_status}) was preserved."
+                )
+
+            self._record_event(
+                connection,
+                university_id,
+                "Email Sent",
+                previous_status,
+                new_status,
+                description,
+                gmail_message_id
+            )
+
+            return {
+                "success": True,
+                "duplicate": False,
+                "university_id": university_id,
+                "university_name": university["university_name"],
+                "previous_status": previous_status,
+                "status": new_status,
+                "status_updated": update_status,
+                "association_method": association_method,
+                "gmail_message_id": gmail_message_id
+            }
+
     # ---------------------------------------------------------
     # STATUS MANAGEMENT
     # ---------------------------------------------------------

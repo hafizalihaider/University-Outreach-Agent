@@ -1,8 +1,13 @@
 
-"""Exact-address filtering and AI classification for university Gmail messages.
+"""Exact-address filtering and direction-aware AI classification.
 
 Only messages exchanged with exact email addresses in the active university
 directory are eligible for processing.
+
+Supported directions:
+    incoming: University -> User
+    sent:     User -> University
+    draft:    Unsent message addressed to a university
 """
 
 from __future__ import annotations
@@ -13,20 +18,57 @@ from email.utils import getaddresses
 from typing import Any, Iterable
 
 
-CLASSIFICATION_CATEGORIES = (
+# ---------------------------------------------------------------------------
+# EMAIL CLASSIFICATION TAXONOMIES
+# ---------------------------------------------------------------------------
+
+INCOMING_CATEGORIES = (
     "Acceptance",
     "Rejection",
     "Waiting List",
     "Acknowledgement",
+    "Under Review",
     "Information Requested",
+    "Documents Requested",
     "Eligibility",
-    "Funding",
+    "Funding & Scholarship",
     "Program Information",
+    "Interview & Meeting",
     "Follow-up Required",
+    "Deferral",
     "Other",
     "Unclear",
 )
 
+SENT_CATEGORIES = (
+    "Initial Inquiry",
+    "Follow-up",
+    "Exchange Application",
+    "Course Equivalency",
+    "Eligibility Inquiry",
+    "Funding Inquiry",
+    "Document Submission",
+    "Information Request",
+    "Interview / Meeting Response",
+    "Thank You",
+    "Other",
+)
+
+DRAFT_CATEGORIES = SENT_CATEGORIES
+
+CLASSIFICATION_CATEGORIES_BY_DIRECTION = {
+    "incoming": INCOMING_CATEGORIES,
+    "sent": SENT_CATEGORIES,
+    "draft": DRAFT_CATEGORIES,
+}
+
+# Backward compatibility with existing incoming-classification code.
+CLASSIFICATION_CATEGORIES = INCOMING_CATEGORIES
+
+
+# ---------------------------------------------------------------------------
+# EXACT UNIVERSITY EMAIL MATCHING
+# ---------------------------------------------------------------------------
 
 def normalize_email(value: str | None) -> str:
     """Normalize an address for exact comparison."""
@@ -108,6 +150,10 @@ def gmail_queries_for_address(address: str) -> dict[str, str]:
     }
 
 
+# ---------------------------------------------------------------------------
+# CLASSIFICATION HELPERS
+# ---------------------------------------------------------------------------
+
 def _unclear_result(rationale: str) -> dict[str, Any]:
     """Return a safe fallback when classification cannot be trusted."""
     return {
@@ -117,77 +163,168 @@ def _unclear_result(rationale: str) -> dict[str, Any]:
     }
 
 
-def classify_incoming_message(
-    ollama_client,
-    subject: str,
-    body: str,
-) -> dict[str, Any]:
-    """Classify an incoming university email using the configured Ollama model.
-
-    This function does not change university application statuses.
-    """
-
-    prompt = f"""Classify this university email using exactly ONE category
-from the following list:
-
-{', '.join(CLASSIFICATION_CATEGORIES)}
-
-CLASSIFICATION RULES:
+def _incoming_classification_rules() -> str:
+    return """
+INCOMING EMAIL CATEGORY DEFINITIONS:
 
 1. Acceptance:
-   Explicit admission, selection, or approval of the applicant.
+   Explicit acceptance, admission, selection, or approval.
 
 2. Rejection:
    Explicit rejection or denial of the applicant or application.
 
 3. Waiting List:
-   The university explicitly states that the applicant has been placed
-   on a waiting list, waitlist, or reserve list.
-   Do not use this category merely because the application is pending,
-   under review, or awaiting a decision.
+   Explicit placement on a waiting list, waitlist, or reserve list.
+   Ordinary pending applications do not qualify.
 
 4. Acknowledgement:
-   Receipt confirmation, autoresponder, or confirmation that an email
-   or application has been received.
-   Acknowledgement is NEVER Acceptance.
+   Confirmation that an email, application, or documents were received.
+   An acknowledgement is NEVER an acceptance.
 
-5. Information Requested:
-   The university asks the applicant to provide documents, details,
-   forms, or additional information.
+5. Under Review:
+   Explicit confirmation that the application is being evaluated,
+   reviewed, or considered, without a final decision.
 
-6. Eligibility:
-   The email explains eligibility requirements or evaluates whether
-   the applicant meets them.
+6. Information Requested:
+   The university asks the applicant for additional information,
+   explanations, or details that are not primarily documents.
 
-7. Funding:
-   Scholarships, grants, financial aid, stipends, or funding details.
+7. Documents Requested:
+   The university explicitly requests transcripts, certificates,
+   forms, identification, or other supporting documents.
 
-8. Program Information:
-   Exchange program details, courses, dates, curriculum, or structure.
+8. Eligibility:
+   Explanation or evaluation of eligibility requirements.
 
-9. Follow-up Required:
-   The university explicitly requests a response or action, or the
-   correspondence clearly requires follow-up.
+9. Funding & Scholarship:
+   Scholarships, grants, financial aid, stipends, or funding decisions.
 
-10. Other:
-    Relevant university correspondence that does not fit another category.
+10. Program Information:
+    Exchange program details, courses, curriculum, dates, or structure.
 
-11. Unclear:
-    Insufficient information to make a reliable classification.
+11. Interview & Meeting:
+    Interview invitations, meeting invitations, or scheduling details.
 
-IMPORTANT:
-- Never infer acceptance from polite or encouraging language.
-- Never infer rejection from delays or pending decisions.
-- A waiting list requires an explicit waiting-list decision.
-- If multiple categories appear relevant, select the primary purpose
-  of the email.
-- Be conservative. Choose Unclear when evidence is insufficient.
-- Do not modify or recommend changes to the university's application status.
+12. Follow-up Required:
+    The university explicitly asks the applicant to respond or take
+    a specific action that does not fit a more specific category.
 
-Return ONLY valid JSON in this format:
+13. Deferral:
+    An application or decision has explicitly been deferred to a
+    later intake, semester, or period.
+
+14. Other:
+    Relevant university correspondence not covered above.
+
+15. Unclear:
+    Insufficient evidence for reliable classification.
+
+INCOMING CLASSIFICATION RULES:
+- Do not infer acceptance from polite or encouraging language.
+- Do not infer rejection from delays or pending decisions.
+- Waiting List requires an explicit waiting-list decision.
+- Receipt confirmation is Acknowledgement, not Acceptance.
+- Under Review is not Acceptance.
+- Select the primary purpose of the message.
+- Be conservative when evidence is insufficient.
+"""
+
+
+def _outgoing_classification_rules() -> str:
+    return """
+OUTGOING EMAIL CATEGORY DEFINITIONS:
+
+1. Initial Inquiry:
+   First contact asking about an exchange opportunity or collaboration.
+
+2. Follow-up:
+   Requesting an update or continuing an earlier conversation.
+
+3. Exchange Application:
+   Formal application or expression of interest in an exchange program.
+
+4. Course Equivalency:
+   Asking about course matching, academic credit, or transferability.
+
+5. Eligibility Inquiry:
+   Asking whether the applicant meets eligibility requirements.
+
+6. Funding Inquiry:
+   Asking about scholarships, financial assistance, or funding.
+
+7. Document Submission:
+   Sending transcripts, certificates, forms, or requested documents.
+
+8. Information Request:
+   Asking about program details, deadlines, courses, or requirements.
+
+9. Interview / Meeting Response:
+   Responding to an interview or meeting invitation.
+
+10. Thank You:
+    Primarily expressing thanks or appreciation.
+
+11. Other:
+    Outgoing correspondence not covered above.
+
+OUTGOING CLASSIFICATION RULES:
+- Classify the purpose of the message, not its grammatical format.
+- A follow-up asking about application progress is Follow-up.
+- An email sending requested transcripts is Document Submission.
+- An email asking about course credit transfer is Course Equivalency.
+- Choose the primary purpose when several topics appear.
+- Do not classify a draft or sent email as an incoming university decision.
+"""
+
+
+def _build_classification_prompt(
+    subject: str,
+    body: str,
+    direction: str,
+) -> str:
+    """Build a direction-specific classification prompt."""
+
+    if direction == "incoming":
+        category_list = INCOMING_CATEGORIES
+        rules = _incoming_classification_rules()
+
+    elif direction == "sent":
+        category_list = SENT_CATEGORIES
+        rules = _outgoing_classification_rules()
+
+    elif direction == "draft":
+        category_list = DRAFT_CATEGORIES
+        rules = _outgoing_classification_rules()
+
+    else:
+        raise ValueError(
+            "direction must be 'incoming', 'sent', or 'draft'."
+        )
+
+    return f"""Classify this university email.
+
+EMAIL DIRECTION: {direction.upper()}
+
+You MUST select exactly ONE category from this direction's category list.
+
+ALLOWED CATEGORIES:
+{json.dumps(category_list, ensure_ascii=False)}
+
+{rules}
+
+GENERAL RULES:
+- Never invent information that is not present in the email.
+- Classify the primary purpose of the email.
+- Do not use categories belonging to another email direction.
+- If the email is ambiguous, choose Unclear.
+- Return a confidence value between 0.0 and 1.0.
+- The rationale must be one concise factual sentence.
+- Do not recommend or perform changes to university application status.
+
+Return ONLY valid JSON:
 
 {{
-    "category": "one category from the list",
+    "category": "one allowed category",
     "confidence": 0.0,
     "rationale": "One concise sentence explaining the classification."
 }}
@@ -199,6 +336,38 @@ Email body:
 {str(body or "")[:9000]}
 """
 
+
+# ---------------------------------------------------------------------------
+# DIRECTION-AWARE OLLAMA CLASSIFICATION
+# ---------------------------------------------------------------------------
+
+def classify_message(
+    ollama_client,
+    subject: str,
+    body: str,
+    direction: str,
+) -> dict[str, Any]:
+    """Classify an incoming, sent, or draft university email.
+
+    This function only classifies email content. It never changes
+    university application statuses or manually assigned categories.
+    """
+
+    direction = str(direction or "").strip().lower()
+
+    if direction not in CLASSIFICATION_CATEGORIES_BY_DIRECTION:
+        raise ValueError(
+            "direction must be 'incoming', 'sent', or 'draft'."
+        )
+
+    allowed_categories = CLASSIFICATION_CATEGORIES_BY_DIRECTION[direction]
+
+    prompt = _build_classification_prompt(
+        subject=subject,
+        body=body,
+        direction=direction,
+    )
+
     response = ollama_client._request(
         "/api/chat",
         {
@@ -208,8 +377,10 @@ Email body:
                     "role": "system",
                     "content": (
                         "You are a conservative university email "
-                        "classification engine. Do not explain your "
-                        "reasoning. Return only the requested JSON object."
+                        "classification engine. Follow the supplied "
+                        "direction-specific categories exactly. "
+                        "Do not explain your reasoning. "
+                        "Return only the requested JSON object."
                     ),
                 },
                 {
@@ -219,8 +390,6 @@ Email body:
             ],
             "stream": False,
             "format": "json",
-            # Qwen3.5 can spend its generation budget on thinking.
-            # Disable thinking so the response contains the classification.
             "think": False,
             "options": {
                 "temperature": 0,
@@ -248,8 +417,8 @@ Email body:
 
         if done_reason == "length":
             return _unclear_result(
-                "The model reached its output-token limit before returning "
-                "classification JSON."
+                "The model reached its output-token limit before "
+                "returning classification JSON."
             )
 
         if message.get("thinking"):
@@ -276,9 +445,10 @@ Email body:
 
     category = str(result.get("category", "Unclear")).strip()
 
-    if category not in CLASSIFICATION_CATEGORIES:
+    if category not in allowed_categories:
         return _unclear_result(
-            "The model returned an unsupported classification category."
+            "The model returned a category that is not allowed "
+            f"for {direction} emails."
         )
 
     try:
@@ -304,3 +474,17 @@ Email body:
         "confidence": confidence,
         "rationale": rationale,
     }
+
+
+def classify_incoming_message(
+    ollama_client,
+    subject: str,
+    body: str,
+) -> dict[str, Any]:
+    """Backward-compatible incoming email classification function."""
+    return classify_message(
+        ollama_client=ollama_client,
+        subject=subject,
+        body=body,
+        direction="incoming",
+    )
