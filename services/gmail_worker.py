@@ -1,26 +1,23 @@
 
-"""
-Background Gmail worker for University Outreach Agent.
-
-Runs Gmail API operations, message persistence, and AI classification
-outside the GUI thread.
-"""
+"""Background Gmail operations for University Outreach Agent."""
 
 from __future__ import annotations
 
+import base64
+from email.message import EmailMessage
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
 from database import Database
 from services.gmail_client import GmailClient
-from services.ollama_client import OllamaClient
-from services.university_email_filter import classify_message
 from services.university_gmail_sync import retrieve_university_messages
 from services.university_message_store import UniversityMessageStore
 
 
 class GmailWorker(QThread):
+    """Run one serialized Gmail operation outside the GUI thread."""
+
     operation_succeeded = Signal(str, object)
     operation_failed = Signal(str, str)
 
@@ -32,41 +29,42 @@ class GmailWorker(QThread):
         "send_draft",
         "count_drafts",
         "sync_university_messages",
+        "trash_message",
+        "trash_messages",
     )
-
-    DEFAULT_CLASSIFICATION_MODEL = "qwen3.5:0.8b"
 
     def __init__(
         self,
         operation: str,
         arguments: dict[str, Any] | None = None,
         parent=None,
+        database: Database | None = None,
     ):
         super().__init__(parent)
 
-        if operation not in self.SUPPORTED_OPERATIONS:
-            raise ValueError(
-                f"Unsupported Gmail operation: {operation}"
+        self.operation = str(operation or "").strip()
+        self.arguments = arguments if arguments is not None else {}
+
+        self.database = database or Database()
+        self.gmail_client = GmailClient()
+        self.store = UniversityMessageStore(self.database)
+
+    def run(self):
+        try:
+            self._validate_arguments()
+
+            handler = getattr(
+                self,
+                f"_{self.operation}",
+                None,
             )
 
-        self.operation = operation
-        self.arguments = dict(arguments or {})
+            if handler is None:
+                raise ValueError(
+                    f"Unsupported Gmail operation: {self.operation}"
+                )
 
-    def run(self) -> None:
-        try:
-            client = GmailClient()
-
-            operations = {
-                "list_drafts": self._list_drafts,
-                "get_draft": self._get_draft,
-                "create_draft": self._create_draft,
-                "delete_draft": self._delete_draft,
-                "send_draft": self._send_draft,
-                "count_drafts": self._count_drafts,
-                "sync_university_messages": self._sync_university_messages,
-            }
-
-            result = operations[self.operation](client)
+            result = handler(self.arguments)
 
             self.operation_succeeded.emit(
                 self.operation,
@@ -76,311 +74,556 @@ class GmailWorker(QThread):
         except Exception as error:
             self.operation_failed.emit(
                 self.operation,
-                str(error),
+                f"{type(error).__name__}: {error}",
             )
 
-    def _list_drafts(self, client):
-        self._validate_arguments({"max_results", "query"})
+    # ---------------------------------------------------------
+    # VALIDATION AND SHARED HELPERS
+    # ---------------------------------------------------------
 
-        return client.list_drafts(
-            max_results=self.arguments.get("max_results", 100),
-            query=self.arguments.get("query"),
+    def _validate_arguments(self):
+        if self.operation not in self.SUPPORTED_OPERATIONS:
+            raise ValueError(
+                f"Unsupported Gmail operation: {self.operation}"
+            )
+
+        if not isinstance(self.arguments, dict):
+            raise TypeError(
+                "Gmail worker arguments must be a dictionary."
+            )
+
+    def _service(self):
+        """Return the authenticated Gmail API v1 service."""
+
+        service = self.gmail_client._get_service()
+
+        if service is None:
+            raise RuntimeError(
+                "Gmail API service could not be initialized."
+            )
+
+        return service
+
+    @staticmethod
+    def _required_text(arguments, key):
+        value = str(arguments.get(key) or "").strip()
+
+        if not value:
+            raise ValueError(
+                f"The '{key}' argument is required."
+            )
+
+        return value
+
+    @staticmethod
+    def _format_draft(full_draft: dict[str, Any]) -> dict[str, Any]:
+        """Convert a Gmail draft resource into the Draft Emails data format."""
+
+        from services.university_gmail_sync import _format_message
+
+        draft_id = str(full_draft.get("id") or "")
+        message = full_draft.get("message") or {}
+
+        if not draft_id or not isinstance(message, dict):
+            raise ValueError(
+                "Gmail returned an invalid draft resource."
+            )
+
+        formatted = _format_message(
+            message,
+            "draft",
+            draft_id=draft_id,
         )
 
-    def _get_draft(self, client):
-        self._validate_arguments({"draft_id"})
+        internal_date = formatted.get("internal_date") or ""
 
-        draft_id = self.arguments.get("draft_id")
+        date_value = (
+            formatted.get("date_header")
+            or internal_date
+            or "—"
+        )
 
-        if not draft_id:
-            raise ValueError("A Gmail draft ID is required.")
-
-        return client.get_draft(draft_id)
-
-    def _create_draft(self, client):
-        allowed = {
-            "to",
-            "subject",
-            "body",
-            "cc",
-            "bcc",
-            "thread_id",
-            "headers",
+        return {
+            "id": draft_id,
+            "message_id": formatted.get("gmail_message_id", ""),
+            "thread_id": formatted.get("gmail_thread_id", ""),
+            "to": formatted.get("to", ""),
+            "cc": formatted.get("cc", ""),
+            "bcc": formatted.get("bcc", ""),
+            "from": formatted.get("from", ""),
+            "subject": formatted.get("subject") or "(No subject)",
+            "body": formatted.get("body", ""),
+            "html_body": formatted.get("html_body", ""),
+            "snippet": formatted.get("snippet", ""),
+            "date": date_value,
+            "created_at": date_value,
+            "internal_date": internal_date,
+            "headers": formatted.get("headers", {}),
         }
 
-        self._validate_arguments(allowed)
-
-        required = {"to", "subject", "body"}
-        missing = required - self.arguments.keys()
-
-        if missing:
-            raise ValueError(
-                "Missing required draft arguments: "
-                + ", ".join(sorted(missing))
+    def _load_full_draft(self, draft_id: str) -> dict[str, Any]:
+        result = (
+            self._service()
+            .users()
+            .drafts()
+            .get(
+                userId="me",
+                id=draft_id,
+                format="full",
             )
-
-        return client.create_draft(
-            to=self.arguments["to"],
-            subject=self.arguments["subject"],
-            body=self.arguments["body"],
-            cc=self.arguments.get("cc", ""),
-            bcc=self.arguments.get("bcc", ""),
-            thread_id=self.arguments.get("thread_id"),
-            headers=self.arguments.get("headers"),
+            .execute()
         )
 
-    def _delete_draft(self, client):
-        self._validate_arguments({"draft_id"})
+        if not isinstance(result, dict):
+            raise RuntimeError(
+                "Gmail returned an invalid draft response."
+            )
 
-        draft_id = self.arguments.get("draft_id")
+        return self._format_draft(result)
 
-        if not draft_id:
-            raise ValueError("A Gmail draft ID is required.")
+    def _delete_local_message(self, gmail_message_id: str) -> None:
+        """Remove a local message after Gmail confirms the operation."""
 
-        return client.delete_draft(draft_id)
+        message_id = str(gmail_message_id or "").strip()
 
-    def _send_draft(self, client):
-        """Send the selected existing Gmail draft."""
-        self._validate_arguments({"draft_id"})
+        if not message_id:
+            return
 
-        draft_id = self.arguments.get("draft_id")
+        with self.database.connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM gmail_messages
+                WHERE gmail_message_id = ?
+                """,
+                (message_id,),
+            )
 
-        if not isinstance(draft_id, str) or not draft_id.strip():
-            raise ValueError("A valid Gmail draft ID is required.")
+    def _delete_local_draft(
+        self,
+        draft_id: str,
+        message_id: str = "",
+    ) -> None:
+        """Remove a local draft after Gmail confirms deletion or sending."""
 
-        return client.send_draft(draft_id.strip())
+        draft_id = str(draft_id or "").strip()
+        message_id = str(message_id or "").strip()
 
-    def _count_drafts(self, client):
-        self._validate_arguments(set())
-        return client.count_drafts()
+        if not draft_id and not message_id:
+            return
 
-    def _sync_university_messages(self, client):
-        """
-        Retrieve, verify, persist, and classify university-related messages.
+        with self.database.connect() as connection:
 
-        This operation never modifies university application statuses.
-        """
-        self._validate_arguments({
-            "max_results_per_query",
-            "classification_model",
-        })
+            if draft_id and message_id:
+                connection.execute(
+                    """
+                    DELETE FROM gmail_messages
+                    WHERE direction = 'draft'
+                    AND (
+                        gmail_draft_id = ?
+                        OR gmail_message_id = ?
+                    )
+                    """,
+                    (draft_id, message_id),
+                )
 
-        max_results = self.arguments.get(
+            elif draft_id:
+                connection.execute(
+                    """
+                    DELETE FROM gmail_messages
+                    WHERE direction = 'draft'
+                    AND gmail_draft_id = ?
+                    """,
+                    (draft_id,),
+                )
+
+            else:
+                connection.execute(
+                    """
+                    DELETE FROM gmail_messages
+                    WHERE direction = 'draft'
+                    AND gmail_message_id = ?
+                    """,
+                    (message_id,),
+                )
+
+    @staticmethod
+    def _encode_raw_email(
+        to: str,
+        subject: str,
+        body: str,
+        cc: str = "",
+        bcc: str = "",
+    ) -> str:
+
+        message = EmailMessage()
+
+        message["To"] = to
+
+        if cc:
+            message["Cc"] = cc
+
+        if bcc:
+            message["Bcc"] = bcc
+
+        message["Subject"] = subject
+        message.set_content(body)
+
+        return (
+            base64.urlsafe_b64encode(message.as_bytes())
+            .decode("ascii")
+            .rstrip("=")
+        )
+
+    # ---------------------------------------------------------
+    # DRAFT OPERATIONS
+    # ---------------------------------------------------------
+
+    def _list_drafts(self, arguments):
+
+        maximum = arguments.get("max_results", 100)
+
+        try:
+            maximum = int(maximum)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "max_results must be a positive integer."
+            )
+
+        if maximum < 1:
+            raise ValueError(
+                "max_results must be a positive integer."
+            )
+
+        maximum = min(maximum, 500)
+
+        response = (
+            self._service()
+            .users()
+            .drafts()
+            .list(
+                userId="me",
+                maxResults=maximum,
+            )
+            .execute()
+        )
+
+        draft_refs = response.get("drafts", []) or []
+        drafts = []
+
+        for item in draft_refs:
+
+            draft_id = str(item.get("id") or "").strip()
+
+            if not draft_id:
+                continue
+
+            try:
+                drafts.append(
+                    self._load_full_draft(draft_id)
+                )
+
+            except Exception:
+                message = item.get("message") or {}
+
+                drafts.append({
+                    "id": draft_id,
+                    "message_id": str(message.get("id") or ""),
+                    "thread_id": str(message.get("threadId") or ""),
+                    "to": "",
+                    "subject": "(Draft details unavailable)",
+                    "body": "",
+                    "snippet": "",
+                    "date": "—",
+                    "created_at": "—",
+                })
+
+        return drafts
+
+    def _get_draft(self, arguments):
+
+        draft_id = self._required_text(
+            arguments,
+            "draft_id",
+        )
+
+        return self._load_full_draft(draft_id)
+
+    def _create_draft(self, arguments):
+
+        recipient = self._required_text(
+            arguments,
+            "to",
+        )
+
+        subject = str(
+            arguments.get("subject") or ""
+        ).strip()
+
+        body = str(
+            arguments.get("body") or ""
+        )
+
+        if not body.strip():
+            raise ValueError(
+                "The email body cannot be empty."
+            )
+
+        raw = self._encode_raw_email(
+            to=recipient,
+            subject=subject,
+            body=body,
+            cc=str(arguments.get("cc") or "").strip(),
+            bcc=str(arguments.get("bcc") or "").strip(),
+        )
+
+        result = (
+            self._service()
+            .users()
+            .drafts()
+            .create(
+                userId="me",
+                body={
+                    "message": {
+                        "raw": raw,
+                    }
+                },
+            )
+            .execute()
+        )
+
+        return result
+
+    def _delete_draft(self, arguments):
+
+        draft_id = self._required_text(
+            arguments,
+            "draft_id",
+        )
+
+        self._service().users().drafts().delete(
+            userId="me",
+            id=draft_id,
+        ).execute()
+
+        self._delete_local_draft(draft_id)
+
+        return {
+            "draft_id": draft_id,
+            "deleted": True,
+        }
+
+    def _send_draft(self, arguments):
+
+        draft_id = self._required_text(
+            arguments,
+            "draft_id",
+        )
+
+        result = (
+            self._service()
+            .users()
+            .drafts()
+            .send(
+                userId="me",
+                body={
+                    "id": draft_id,
+                },
+            )
+            .execute()
+        )
+
+        message_id = str(
+            result.get("id") or ""
+        ).strip()
+
+        if not message_id:
+            raise RuntimeError(
+                "Gmail returned no sent message ID. "
+                "Verify the Sent folder before attempting another send."
+            )
+
+        self._delete_local_draft(draft_id)
+
+        return {
+            "success": True,
+            "draft_id": draft_id,
+            "message_id": message_id,
+            "thread_id": str(
+                result.get("threadId") or ""
+            ),
+        }
+
+    def _count_drafts(self, arguments):
+
+        total = 0
+        page_token = None
+        service = self._service()
+
+        while True:
+
+            request_args = {
+                "userId": "me",
+                "maxResults": 500,
+            }
+
+            if page_token:
+                request_args["pageToken"] = page_token
+
+            response = (
+                service.users()
+                .drafts()
+                .list(**request_args)
+                .execute()
+            )
+
+            total += len(
+                response.get("drafts", []) or []
+            )
+
+            page_token = response.get("nextPageToken")
+
+            if not page_token:
+                break
+
+        return total
+
+    # ---------------------------------------------------------
+    # UNIVERSITY MESSAGE SYNCHRONIZATION
+    # ---------------------------------------------------------
+
+    def _sync_university_messages(self, arguments):
+
+        maximum = arguments.get(
             "max_results_per_query",
             500,
         )
 
-        if (
-            isinstance(max_results, bool)
-            or not isinstance(max_results, int)
-            or max_results < 1
-        ):
+        try:
+            maximum = int(maximum)
+        except (TypeError, ValueError):
             raise ValueError(
                 "max_results_per_query must be a positive integer."
             )
 
-        classification_model = str(
-            self.arguments.get(
-                "classification_model",
-                self.DEFAULT_CLASSIFICATION_MODEL,
-            )
-        ).strip()
-
-        if not classification_model:
+        if maximum < 1:
             raise ValueError(
-                "classification_model cannot be empty."
+                "max_results_per_query must be a positive integer."
             )
 
-        database = Database()
-        universities = database.get_universities()
+        # IMPORTANT:
+        # retrieve_university_messages expects a list of university
+        # dictionaries, not a Database object.
+        university_rows = self.database.get_universities()
 
-        if not universities:
-            return []
-
-        gmail_service = client._get_service()
-
-        messages = retrieve_university_messages(
-            gmail_service=gmail_service,
-            university_rows=universities,
-            max_results_per_query=max_results,
-            user_id="me",
-        )
-
-        store = UniversityMessageStore(database)
-        storage_result = store.save_messages(messages)
-
-        print(
-            "University Gmail persistence completed: "
-            f"{storage_result['saved']} messages saved/updated, "
-            f"{storage_result['associations']} new university associations, "
-            f"{storage_result['skipped']} skipped."
-        )
-
-        classification_result = self._classify_pending_messages(
-            store=store,
-            model_name=classification_model,
-        )
-
-        print(
-            "University email AI classification completed: "
-            f"{classification_result['classified']} classified, "
-            f"{classification_result['failed']} failed, "
-            f"{classification_result['remaining']} awaiting classification."
-        )
-
-        for direction, counts in classification_result["by_direction"].items():
-            print(
-                f"  {direction.capitalize()}: "
-                f"{counts['classified']} classified, "
-                f"{counts['failed']} failed, "
-                f"{counts['remaining']} remaining."
+        if not isinstance(university_rows, list):
+            raise TypeError(
+                "Database.get_universities() must return "
+                "a list of university records."
             )
 
-        return messages
+        verified_messages = retrieve_university_messages(
+            self._service(),
+            university_rows,
+            max_results_per_query=maximum,
+        )
 
-    def _classify_pending_messages(
-        self,
-        store: UniversityMessageStore,
-        model_name: str,
-    ) -> dict[str, Any]:
-        """Classify pending incoming, sent, and draft messages."""
+        self.store.save_messages(verified_messages)
 
-        directions = ("incoming", "sent", "draft")
-        pending_messages = store.get_pending_classifications()
+        return verified_messages
 
-        by_direction = {
-            direction: {
-                "classified": 0,
-                "failed": 0,
-                "remaining": 0,
-            }
-            for direction in directions
-        }
+    # ---------------------------------------------------------
+    # MOVE MESSAGE(S) TO GMAIL TRASH
+    # ---------------------------------------------------------
 
-        if not pending_messages:
-            return {
-                "classified": 0,
-                "failed": 0,
-                "remaining": 0,
-                "by_direction": by_direction,
-            }
+    def _trash_message(self, arguments):
 
-        ollama = OllamaClient(model=model_name)
+        message_id = self._required_text(
+            arguments,
+            "message_id",
+        )
 
-        try:
-            ollama.ensure_model_loaded()
+        # Gmail must confirm the operation before local deletion.
+        result = (
+            self._service()
+            .users()
+            .messages()
+            .trash(
+                userId="me",
+                id=message_id,
+            )
+            .execute()
+        )
 
-        except Exception as error:
-            print(
-                "Ollama model could not be loaded. "
-                f"Classification postponed: {error}"
+        if not isinstance(result, dict) or not result.get("id"):
+            raise RuntimeError(
+                "Gmail did not confirm that the message was trashed."
             )
 
-            for message in pending_messages:
-                direction = message.get("direction")
-
-                if direction in by_direction:
-                    by_direction[direction]["failed"] += 1
-
-            remaining_messages = store.get_pending_classifications()
-
-            for message in remaining_messages:
-                direction = message.get("direction")
-
-                if direction in by_direction:
-                    by_direction[direction]["remaining"] += 1
-
-            return {
-                "classified": 0,
-                "failed": len(pending_messages),
-                "remaining": len(remaining_messages),
-                "by_direction": by_direction,
-            }
-
-        classified = 0
-        failed = 0
-
-        for message in pending_messages:
-            message_id = message["gmail_message_id"]
-            direction = message.get("direction")
-
-            if direction not in by_direction:
-                failed += 1
-                print(
-                    f"Classification skipped: unsupported direction "
-                    f"for message {message_id}."
-                )
-                continue
-
-            subject = message.get("subject") or ""
-            body = message.get("body") or message.get("snippet") or ""
-
-            if not body.strip():
-                failed += 1
-                by_direction[direction]["failed"] += 1
-
-                print(
-                    "Classification skipped: "
-                    f"message {message_id} has no usable body."
-                )
-                continue
-
-            try:
-                result = classify_message(
-                    ollama_client=ollama,
-                    subject=subject,
-                    body=body,
-                    direction=direction,
-                )
-
-                saved = store.save_ai_classification(
-                    gmail_message_id=message_id,
-                    category=result["category"],
-                    confidence=result["confidence"],
-                    rationale=result["rationale"],
-                    direction=direction,
-                )
-
-                if saved:
-                    classified += 1
-                    by_direction[direction]["classified"] += 1
-
-                else:
-                    print(
-                        "Classification result not applied: "
-                        f"message {message_id} was already classified "
-                        "or manually categorized."
-                    )
-
-            except Exception as error:
-                failed += 1
-                by_direction[direction]["failed"] += 1
-
-                print(
-                    "AI classification failed for "
-                    f"{direction} message {message_id}: {error}"
-                )
-
-        remaining_messages = store.get_pending_classifications()
-
-        for message in remaining_messages:
-            direction = message.get("direction")
-
-            if direction in by_direction:
-                by_direction[direction]["remaining"] += 1
+        self._delete_local_message(message_id)
 
         return {
-            "classified": classified,
-            "failed": failed,
-            "remaining": len(remaining_messages),
-            "by_direction": by_direction,
+            "message_id": message_id,
+            "trashed": True,
         }
 
-    def _validate_arguments(self, allowed: set[str]) -> None:
-        unexpected = self.arguments.keys() - allowed
+    def _trash_messages(self, arguments):
 
-        if unexpected:
-            raise ValueError(
-                "Unexpected arguments for "
-                f"{self.operation}: {', '.join(sorted(unexpected))}"
+        message_ids = arguments.get("message_ids")
+
+        if not isinstance(message_ids, (list, tuple, set)):
+            raise TypeError(
+                "message_ids must be a list of Gmail message IDs."
             )
+
+        unique_ids = list(dict.fromkeys(
+            str(value).strip()
+            for value in message_ids
+            if str(value).strip()
+        ))
+
+        if not unique_ids:
+            raise ValueError(
+                "At least one Gmail message ID is required."
+            )
+
+        succeeded = []
+        failed = []
+
+        service = self._service()
+
+        # Sequential processing prevents overlapping Gmail mutations.
+        # Each local record is removed only after its own successful
+        # Gmail Trash response.
+        for message_id in unique_ids:
+
+            try:
+                result = (
+                    service.users()
+                    .messages()
+                    .trash(
+                        userId="me",
+                        id=message_id,
+                    )
+                    .execute()
+                )
+
+                if not isinstance(result, dict) or not result.get("id"):
+                    raise RuntimeError(
+                        "Gmail did not confirm the Trash operation."
+                    )
+
+                self._delete_local_message(message_id)
+                succeeded.append(message_id)
+
+            except Exception as error:
+                failed.append({
+                    "message_id": message_id,
+                    "error": (
+                        f"{type(error).__name__}: {error}"
+                    ),
+                })
+
+        return {
+            "succeeded": succeeded,
+            "failed": failed,
+        }

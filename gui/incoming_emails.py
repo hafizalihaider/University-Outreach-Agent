@@ -1,14 +1,14 @@
+
 """
 Incoming Emails page for University Outreach Agent.
 
-Displays verified university-related incoming Gmail messages using the same
-integrated card/list and preview layout as Draft Emails.
-
-Gmail synchronization runs in a background GmailWorker. The local
-UniversityMessageStore is the persistent source for the displayed messages.
-Reply requests are emitted to the main window with the original message,
-including its Gmail thread ID, so the existing reply workflow can preserve
-the conversation.
+Features:
+- Synchronizes verified university-related incoming Gmail messages.
+- Displays searchable message cards and a detailed preview.
+- Preserves the existing reply workflow.
+- Supports individual and bulk message selection.
+- Moves confirmed deletions to Gmail Trash.
+- Removes messages from the local store only after Gmail confirms success.
 """
 
 from __future__ import annotations
@@ -16,7 +16,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
+
 from gui.reply_composer import ReplyComposerDialog
+from gui.app_dialogs import AppConfirmationDialog
+
 from PySide6.QtCore import Qt, Signal, QSize, QUrl, QRectF, QPointF
 from PySide6.QtGui import (
     QColor,
@@ -42,13 +45,62 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QAbstractItemView,
     QApplication,
+    QCheckBox,
+    QDialog,
+    QStyle,
+    QStyleOptionButton,
 )
 
 from services.university_message_store import UniversityMessageStore
 
 
+class VisibleCheckBox(QCheckBox):
+    """Checkbox with an explicitly painted white selection tick."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+
+        if not self.isChecked():
+            return
+
+        option = QStyleOptionButton()
+        option.initFrom(self)
+
+        indicator_rect = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator,
+            option,
+            self,
+        )
+
+        if not indicator_rect.isValid():
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        pen = QPen(QColor("#FFFFFF"), 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        x = indicator_rect.x()
+        y = indicator_rect.y()
+        w = indicator_rect.width()
+        h = indicator_rect.height()
+
+        path = QPainterPath()
+        path.moveTo(x + w * 0.23, y + h * 0.52)
+        path.lineTo(x + w * 0.43, y + h * 0.70)
+        path.lineTo(x + w * 0.78, y + h * 0.31)
+
+        painter.drawPath(path)
+        painter.end()
+
+
 class IncomingEmailsPage(QWidget):
-    """Display, search, preview, and reply to incoming university emails."""
+    """Display, search, preview, reply to, and delete incoming emails."""
 
     reply_requested = Signal(object)
 
@@ -82,7 +134,10 @@ class IncomingEmailsPage(QWidget):
         self.current_message: dict[str, Any] | None = None
         self.workers = []
 
+        self.selected_message_ids: set[str] = set()
+
         self._build_ui()
+
         self._set_status(
             "Refresh to retrieve incoming university emails from Gmail.",
             "info",
@@ -125,15 +180,20 @@ class IncomingEmailsPage(QWidget):
     def _icon_from_painter(draw_callback, color="#A9C0D8"):
         pixmap = QPixmap(24, 24)
         pixmap.fill(Qt.GlobalColor.transparent)
+
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
         pen = QPen(QColor(color), 1.8)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
+
         draw_callback(painter)
         painter.end()
+
         return QIcon(pixmap)
 
     @classmethod
@@ -143,58 +203,134 @@ class IncomingEmailsPage(QWidget):
             path.arcMoveTo(QRectF(4.0, 4.0, 16.0, 16.0), 45)
             path.arcTo(QRectF(4.0, 4.0, 16.0, 16.0), 45, 145)
             painter.drawPath(path)
+
             painter.drawPolygon(QPolygonF([
-                QPointF(18.8, 3.5), QPointF(20.4, 9.0), QPointF(14.9, 7.5)
+                QPointF(18.8, 3.5),
+                QPointF(20.4, 9.0),
+                QPointF(14.9, 7.5),
             ]))
+
             path2 = QPainterPath()
             path2.arcMoveTo(QRectF(4.0, 4.0, 16.0, 16.0), 225)
             path2.arcTo(QRectF(4.0, 4.0, 16.0, 16.0), 225, 145)
             painter.drawPath(path2)
+
             painter.drawPolygon(QPolygonF([
-                QPointF(5.2, 20.5), QPointF(3.7, 15.0), QPointF(9.2, 16.5)
+                QPointF(5.2, 20.5),
+                QPointF(3.7, 15.0),
+                QPointF(9.2, 16.5),
             ]))
+
         return cls._icon_from_painter(draw, "#FFFFFF")
 
     def _make_button(self, text, kind="secondary"):
         button = QPushButton(text)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
-        # Match the Draft Emails action controls exactly.
         button.setMinimumHeight(33)
+
         if kind == "primary":
             style = """
                 QPushButton {
-                    background-color: #1769A5; color: #FFFFFF; border: none;
-                    border-radius: 8px; padding: 8px 10px;
-                    font-size: 11px; font-weight: 700;
+                    background-color: #1769A5;
+                    color: #FFFFFF;
+                    border: none;
+                    border-radius: 8px;
+                    padding: 8px 10px;
+                    font-size: 11px;
+                    font-weight: 700;
                 }
                 QPushButton:hover { background-color: #207DBE; }
                 QPushButton:pressed { background-color: #125685; }
-                QPushButton:disabled { background-color: #26364A; color: #71849A; }
+                QPushButton:disabled {
+                    background-color: #26364A;
+                    color: #71849A;
+                }
             """
         elif kind == "danger":
             style = """
                 QPushButton {
-                    background-color: #48212C; color: #FF9AA8; border: none;
-                    border-radius: 8px; padding: 8px 10px;
-                    font-size: 11px; font-weight: 700;
+                    background-color: #48212C;
+                    color: #FF9AA8;
+                    border: 1px solid #65303E;
+                    border-radius: 8px;
+                    padding: 8px 10px;
+                    font-size: 11px;
+                    font-weight: 700;
                 }
-                QPushButton:hover { background-color: #65303E; }
+                QPushButton:hover {
+                    background-color: #65303E;
+                    color: #FFFFFF;
+                }
                 QPushButton:pressed { background-color: #391A23; }
-                QPushButton:disabled { background-color: #26313F; color: #71849A; }
+                QPushButton:disabled {
+                    background-color: #26313F;
+                    color: #71849A;
+                    border-color: #26313F;
+                }
             """
         else:
             style = """
                 QPushButton {
-                    background-color: #172A40; color: #C8D7E8; border: 1px solid #30465E;
-                    border-radius: 8px; padding: 8px 10px;
-                    font-size: 11px; font-weight: 700;
+                    background-color: #172A40;
+                    color: #C8D7E8;
+                    border: 1px solid #30465E;
+                    border-radius: 8px;
+                    padding: 8px 10px;
+                    font-size: 11px;
+                    font-weight: 700;
                 }
-                QPushButton:hover { color: #FFFFFF; background-color: #203B57; border-color: #47708F; }
+                QPushButton:hover {
+                    color: #FFFFFF;
+                    background-color: #203B57;
+                    border-color: #47708F;
+                }
                 QPushButton:pressed { background-color: #14243A; }
-                QPushButton:disabled { background-color: #172538; color: #71859C; border-color: #263B53; }
+                QPushButton:disabled {
+                    background-color: #172538;
+                    color: #71859C;
+                    border-color: #263B53;
+                }
             """
+
         button.setStyleSheet(style)
         return button
+
+    @staticmethod
+    def _make_checkbox(text=""):
+        checkbox = VisibleCheckBox(text)
+        checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        checkbox.setStyleSheet("""
+            QCheckBox {
+                color: #C8D7E8;
+                spacing: 7px;
+                font-size: 10px;
+                font-weight: 650;
+                background: transparent;
+                border: none;
+            }
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 4px;
+                border: 1px solid #536B84;
+                background-color: #14243A;
+            }
+            QCheckBox::indicator:hover {
+                border: 1px solid #70D1FF;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #1769A5;
+                border: 1px solid #70D1FF;
+            }
+            QCheckBox:disabled {
+                color: #71849A;
+            }
+        """)
+        return checkbox
+
+    # ---------------------------------------------------------
+    # MAIN UI
+    # ---------------------------------------------------------
 
     def _build_ui(self):
         page_layout = QVBoxLayout(self)
@@ -215,7 +351,8 @@ class IncomingEmailsPage(QWidget):
         root.setContentsMargins(11, 11, 11, 11)
         root.setSpacing(11)
 
-        # Search, refresh, and status share one compact toolbar.
+        # SEARCH AND ACTION TOOLBAR
+
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
 
@@ -236,9 +373,15 @@ class IncomingEmailsPage(QWidget):
                 font-size: 12px;
                 selection-background-color: #24618A;
             }
-            QLineEdit#IncomingSearch:focus { border: 1px solid #3477A5; }
-            QLineEdit#IncomingSearch::placeholder { color: #8FA8C4; }
-            QLineEdit#IncomingSearch:disabled { color: #71849A; }
+            QLineEdit#IncomingSearch:focus {
+                border: 1px solid #3477A5;
+            }
+            QLineEdit#IncomingSearch::placeholder {
+                color: #8FA8C4;
+            }
+            QLineEdit#IncomingSearch:disabled {
+                color: #71849A;
+            }
         """)
         self.search_input.textChanged.connect(self._populate_list)
 
@@ -252,19 +395,45 @@ class IncomingEmailsPage(QWidget):
         self.refresh_button.setIconSize(QSize(16, 16))
         self.refresh_button.setStyleSheet("""
             QPushButton#IncomingRefreshButton {
-                background-color: #1769A5; color: #FFFFFF; border: none;
-                border-radius: 12px; padding: 0px 13px;
-                font-size: 12px; font-weight: 700; text-align: center;
+                background-color: #1769A5;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 12px;
+                padding: 0px 13px;
+                font-size: 12px;
+                font-weight: 700;
+                text-align: center;
             }
-            QPushButton#IncomingRefreshButton:hover { background-color: #207DBE; }
-            QPushButton#IncomingRefreshButton:pressed { background-color: #125685; }
-            QPushButton#IncomingRefreshButton:disabled { background-color: #26364A; color: #71849A; }
+            QPushButton#IncomingRefreshButton:hover {
+                background-color: #207DBE;
+            }
+            QPushButton#IncomingRefreshButton:pressed {
+                background-color: #125685;
+            }
+            QPushButton#IncomingRefreshButton:disabled {
+                background-color: #26364A;
+                color: #71849A;
+            }
         """)
         self.refresh_button.clicked.connect(self.refresh)
 
+        self.toolbar_delete_button = self._make_button(
+            "Delete",
+            "danger",
+        )
+        self.toolbar_delete_button.setFixedHeight(50)
+        self.toolbar_delete_button.setMinimumWidth(105)
+        self.toolbar_delete_button.clicked.connect(
+            self.delete_selected_messages
+        )
+        self.toolbar_delete_button.setEnabled(False)
+
         toolbar.addWidget(self.search_input, 1)
         toolbar.addWidget(self.refresh_button)
+        toolbar.addWidget(self.toolbar_delete_button)
         root.addLayout(toolbar)
+
+        # STATUS
 
         status_row = QHBoxLayout()
         status_row.setSpacing(7)
@@ -278,32 +447,35 @@ class IncomingEmailsPage(QWidget):
         self.status_label = QLabel("Waiting for Gmail...")
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(
-            "color: #91A5BD; font-size: 11px; background: transparent; border: none;"
+            "color: #91A5BD; font-size: 11px; "
+            "background: transparent; border: none;"
         )
 
         status_row.addWidget(self.status_dot)
         status_row.addWidget(self.status_label, 1)
         root.addLayout(status_row)
 
+        # SPLITTER
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(7)
         splitter.setStyleSheet("""
-            QSplitter::handle {
-                background-color: #0B1422;
-            }
-            QSplitter::handle:hover {
-                background-color: #28435E;
-            }
+            QSplitter::handle { background-color: #0B1422; }
+            QSplitter::handle:hover { background-color: #28435E; }
         """)
 
-        # LEFT: INCOMING MESSAGE CARDS
+        # -----------------------------------------------------
+        # LEFT PANEL: MESSAGE LIST
+        # -----------------------------------------------------
+
         list_panel = self._panel()
         list_layout = QVBoxLayout(list_panel)
         list_layout.setContentsMargins(12, 12, 12, 12)
         list_layout.setSpacing(10)
 
         list_header = QHBoxLayout()
+
         list_title = QLabel("YOUR INCOMING EMAILS")
         list_title.setStyleSheet("""
             QLabel {
@@ -334,6 +506,40 @@ class IncomingEmailsPage(QWidget):
         list_header.addStretch(1)
         list_header.addWidget(self.visible_count_label)
         list_layout.addLayout(list_header)
+
+        # SELECTION AND DELETE CONTROLS
+
+        selection_row = QHBoxLayout()
+        selection_row.setSpacing(8)
+
+        self.select_all_checkbox = self._make_checkbox("Select All")
+        self.select_all_checkbox.setTristate(False)
+        self.select_all_checkbox.toggled.connect(
+            self._on_select_all_toggled
+        )
+
+        self.delete_selected_button = self._make_button(
+            "Delete Selected",
+            "danger",
+        )
+        self.delete_selected_button.clicked.connect(
+            self.delete_selected_messages
+        )
+
+        self.delete_all_button = self._make_button(
+            "Delete All",
+            "danger",
+        )
+        self.delete_all_button.clicked.connect(
+            self.delete_all_messages
+        )
+
+        selection_row.addWidget(self.select_all_checkbox)
+        selection_row.addStretch(1)
+        selection_row.addWidget(self.delete_selected_button)
+        selection_row.addWidget(self.delete_all_button)
+
+        list_layout.addLayout(selection_row)
 
         self.messages_list = QListWidget()
         self.messages_list.setObjectName("IncomingCardsList")
@@ -375,6 +581,7 @@ class IncomingEmailsPage(QWidget):
         self.messages_list.currentItemChanged.connect(
             self._on_message_selected
         )
+
         list_layout.addWidget(self.messages_list, 1)
 
         self.empty_label = QLabel(
@@ -397,13 +604,17 @@ class IncomingEmailsPage(QWidget):
 
         splitter.addWidget(list_panel)
 
-        # RIGHT: EMAIL PREVIEW
+        # -----------------------------------------------------
+        # RIGHT PANEL: EMAIL PREVIEW
+        # -----------------------------------------------------
+
         preview_panel = self._panel()
         preview_layout = QVBoxLayout(preview_panel)
         preview_layout.setContentsMargins(12, 12, 12, 12)
         preview_layout.setSpacing(10)
 
         preview_header = QHBoxLayout()
+
         preview_title = QLabel("EMAIL PREVIEW")
         preview_title.setStyleSheet("""
             QLabel {
@@ -428,13 +639,16 @@ class IncomingEmailsPage(QWidget):
                 font-weight: 800;
             }
         """)
+
         preview_header.addWidget(preview_title)
         preview_header.addStretch(1)
         preview_header.addWidget(self.preview_badge)
         preview_layout.addLayout(preview_header)
 
         preview_layout.addWidget(self._field_label("FROM"))
-        self.sender_label = self._value_label("Select an email to view its sender.")
+        self.sender_label = self._value_label(
+            "Select an email to view its sender."
+        )
         preview_layout.addWidget(self.sender_label)
 
         preview_layout.addWidget(self._field_label("TO"))
@@ -449,15 +663,18 @@ class IncomingEmailsPage(QWidget):
         preview_layout.addWidget(self.subject_label)
 
         details_row = QHBoxLayout()
+
         details_column = QVBoxLayout()
         details_column.setSpacing(5)
         details_column.addWidget(self._field_label("RECEIVED"))
+
         self.date_label = self._value_label("—")
         details_column.addWidget(self.date_label)
 
         university_column = QVBoxLayout()
         university_column.setSpacing(5)
         university_column.addWidget(self._field_label("UNIVERSITY"))
+
         self.university_label = self._value_label("—")
         university_column.addWidget(self.university_label)
 
@@ -467,15 +684,19 @@ class IncomingEmailsPage(QWidget):
 
         self.cc_label = self._value_label("")
         self.bcc_label = self._value_label("")
+
         preview_layout.addWidget(self._field_label("CC"))
         preview_layout.addWidget(self.cc_label)
+
         preview_layout.addWidget(self._field_label("BCC"))
         preview_layout.addWidget(self.bcc_label)
 
         separator = QFrame()
         separator.setFrameShape(QFrame.Shape.HLine)
         separator.setFixedHeight(1)
-        separator.setStyleSheet("background-color: #263B53; border: none;")
+        separator.setStyleSheet(
+            "background-color: #263B53; border: none;"
+        )
         preview_layout.addWidget(separator)
 
         preview_layout.addWidget(self._field_label("MESSAGE BODY"))
@@ -499,28 +720,45 @@ class IncomingEmailsPage(QWidget):
         """)
         preview_layout.addWidget(self.body_preview, 1)
 
+        # PREVIEW ACTIONS
+
         action_row = QHBoxLayout()
         action_row.setSpacing(7)
 
         self.copy_body_button = self._make_button("Copy Body")
         self.copy_body_button.clicked.connect(self.copy_body)
+
         self.copy_details_button = self._make_button("Copy Details")
         self.copy_details_button.clicked.connect(self.copy_details)
+
         self.open_gmail_button = self._make_button("Open Gmail")
-        self.open_gmail_button.clicked.connect(self.open_gmail_conversation)
+        self.open_gmail_button.clicked.connect(
+            self.open_gmail_conversation
+        )
+
         self.reply_button = self._make_button("Reply", "primary")
         self.reply_button.clicked.connect(self._request_reply)
+
+        self.delete_email_button = self._make_button(
+            "Delete Email",
+            "danger",
+        )
+        self.delete_email_button.clicked.connect(
+            self.delete_current_message
+        )
 
         for button in (
             self.copy_body_button,
             self.copy_details_button,
             self.open_gmail_button,
             self.reply_button,
+            self.delete_email_button,
         ):
             button.setEnabled(False)
             action_row.addWidget(button, 1)
 
         preview_layout.addLayout(action_row)
+
         splitter.addWidget(preview_panel)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 1)
@@ -558,10 +796,13 @@ class IncomingEmailsPage(QWidget):
             "success": "#65C7D9",
             "error": "#FF788B",
         }
+
         color = colors.get(state, colors["info"])
+
         self.status_label.setText(message)
         self.status_label.setStyleSheet(
-            f"color: {color}; font-size: 11px; background: transparent; border: none;"
+            f"color: {color}; font-size: 11px; "
+            "background: transparent; border: none;"
         )
         self.status_dot.setStyleSheet(
             f"color: {color}; background: transparent; border: none;"
@@ -572,17 +813,34 @@ class IncomingEmailsPage(QWidget):
         self.search_input.setEnabled(not busy)
         self.messages_list.setEnabled(not busy)
 
+        self.select_all_checkbox.setEnabled(not busy)
+
+        self.delete_selected_button.setEnabled(
+            not busy and bool(self.selected_message_ids)
+        )
+        self.delete_all_button.setEnabled(
+            not busy and bool(self.messages)
+        )
+        self.toolbar_delete_button.setEnabled(
+            not busy and bool(self.selected_message_ids)
+        )
+
         selected = self.current_message is not None
-        for button in (
-            self.copy_body_button,
-            self.copy_details_button,
-            self.open_gmail_button,
-        ):
-            button.setEnabled(not busy and selected)
+
+        self.copy_body_button.setEnabled(not busy and selected)
+        self.copy_details_button.setEnabled(not busy and selected)
+
+        self.open_gmail_button.setEnabled(
+            not busy
+            and selected
+            and bool(self.current_message.get("gmail_thread_id"))
+        )
 
         self.reply_button.setEnabled(
             not busy and selected and self._can_reply(self.current_message)
         )
+
+        self.delete_email_button.setEnabled(not busy and selected)
 
     def _run_worker(self, operation, arguments=None):
         if self.workers:
@@ -594,20 +852,33 @@ class IncomingEmailsPage(QWidget):
                 arguments or {},
                 self,
             )
-            worker.operation_succeeded.connect(self._on_operation_succeeded)
-            worker.operation_failed.connect(self._on_operation_failed)
+
+            worker.operation_succeeded.connect(
+                self._on_operation_succeeded
+            )
+            worker.operation_failed.connect(
+                self._on_operation_failed
+            )
             worker.finished.connect(
                 lambda current=worker: self._release_worker(current)
             )
+
             self.workers.append(worker)
             self._set_busy(True)
-            self._set_status("Communicating with Gmail...", "loading")
+
+            self._set_status(
+                "Communicating with Gmail...",
+                "loading",
+            )
+
             worker.start()
             return True
+
         except Exception as error:
             self._set_busy(False)
             self._set_status(
-                f"Could not start Gmail synchronization: {type(error).__name__}: {error}",
+                f"Could not start Gmail operation: "
+                f"{type(error).__name__}: {error}",
                 "error",
             )
             return False
@@ -615,33 +886,56 @@ class IncomingEmailsPage(QWidget):
     def _release_worker(self, worker):
         if worker in self.workers:
             self.workers.remove(worker)
+
         self._set_busy(bool(self.workers))
 
     def refresh(self):
         if self.workers:
             return
+
         self._run_worker(
             "sync_university_messages",
             {"max_results_per_query": 500},
         )
 
     def _on_operation_succeeded(self, operation, result):
-        if operation != "sync_university_messages":
+        if operation == "sync_university_messages":
+            self._handle_sync_success()
             return
 
+        if operation == "trash_message":
+            self._handle_single_delete_success(result)
+            return
+
+        if operation == "trash_messages":
+            self._handle_bulk_delete_success(result)
+            return
+
+    def _handle_sync_success(self):
         try:
             self.messages = self.store.get_messages("incoming")
+
+            valid_ids = {
+                self._message_id(message)
+                for message in self.messages
+            }
+            self.selected_message_ids.intersection_update(valid_ids)
+
             self._populate_list()
+
             self._set_status(
                 f"{len(self.messages)} incoming emails loaded from Gmail.",
                 "success",
             )
+
         except Exception as error:
             self._set_status(
-                f"Gmail sync completed, but incoming emails could not be loaded: "
-                f"{type(error).__name__}: {error}",
+                "Gmail sync completed, but incoming emails could not be "
+                f"loaded: {type(error).__name__}: {error}",
                 "error",
             )
+
+        self._set_busy(bool(self.workers))
 
     def _on_operation_failed(self, operation, error):
         if operation == "sync_university_messages":
@@ -649,9 +943,16 @@ class IncomingEmailsPage(QWidget):
                 f"Gmail synchronization failed: {error}",
                 "error",
             )
+        elif operation in ("trash_message", "trash_messages"):
+            self._set_status(
+                f"Gmail deletion failed: {error}",
+                "error",
+            )
+
+        self._set_busy(bool(self.workers))
 
     # ---------------------------------------------------------
-    # MESSAGE CARDS
+    # MESSAGE IDENTIFICATION AND FORMATTING
     # ---------------------------------------------------------
 
     @staticmethod
@@ -661,24 +962,34 @@ class IncomingEmailsPage(QWidget):
     @staticmethod
     def _date_value(message):
         date_header = str(message.get("date_header") or "").strip()
+
         if date_header:
             try:
                 parsed = parsedate_to_datetime(date_header)
+
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.astimezone().strftime("%d %b %Y, %I:%M %p")
+
+                return parsed.astimezone().strftime(
+                    "%d %b %Y, %I:%M %p"
+                )
+
             except (TypeError, ValueError, OverflowError):
                 pass
 
         raw = message.get("internal_date")
+
         if raw not in (None, ""):
             try:
                 number = float(raw)
+
                 if number > 10_000_000_000:
                     number /= 1000
+
                 return datetime.fromtimestamp(number).astimezone().strftime(
                     "%d %b %Y, %I:%M %p"
                 )
+
             except (TypeError, ValueError, OSError, OverflowError):
                 pass
 
@@ -688,16 +999,50 @@ class IncomingEmailsPage(QWidget):
     def _clean(value):
         return str(value or "").strip()
 
+    # ---------------------------------------------------------
+    # MESSAGE CARDS
+    # ---------------------------------------------------------
+
     def _create_message_card(self, message):
+        message_id = self._message_id(message)
+
         card = QFrame()
         card.setObjectName("IncomingMessageCard")
         card.setProperty("selected", False)
 
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(11, 9, 11, 9)
+        outer_layout = QHBoxLayout(card)
+        outer_layout.setContentsMargins(10, 8, 10, 8)
+        outer_layout.setSpacing(9)
+
+        checkbox = self._make_checkbox()
+        checkbox.setChecked(message_id in self.selected_message_ids)
+        checkbox.setToolTip("Select this email")
+
+        checkbox.toggled.connect(
+            lambda checked, mid=message_id:
+            self._on_message_checkbox_changed(mid, checked)
+        )
+
+        outer_layout.addWidget(
+            checkbox,
+            0,
+            Qt.AlignmentFlag.AlignTop,
+        )
+
+        content = QFrame()
+        content.setStyleSheet("""
+            QFrame {
+                background: transparent;
+                border: none;
+            }
+        """)
+
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
 
         top = QHBoxLayout()
+
         sender = QLabel(
             self._clean(message.get("sender")) or "Unknown sender"
         )
@@ -717,7 +1062,10 @@ class IncomingEmailsPage(QWidget):
             background: transparent;
             border: none;
         """)
-        date.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        date.setAlignment(
+            Qt.AlignmentFlag.AlignRight
+            | Qt.AlignmentFlag.AlignVCenter
+        )
 
         top.addWidget(sender, 1)
         top.addWidget(date)
@@ -738,9 +1086,11 @@ class IncomingEmailsPage(QWidget):
 
         university = self._clean(message.get("university_names"))
         snippet = self._clean(message.get("snippet"))
+
         secondary = "  •  ".join(
             value for value in (university, snippet) if value
         )
+
         summary = QLabel(secondary or "Incoming message")
         summary.setStyleSheet("""
             color: #8299B3;
@@ -750,6 +1100,8 @@ class IncomingEmailsPage(QWidget):
         """)
         summary.setWordWrap(False)
         layout.addWidget(summary)
+
+        outer_layout.addWidget(content, 1)
 
         card.setStyleSheet("""
             QFrame#IncomingMessageCard {
@@ -762,6 +1114,7 @@ class IncomingEmailsPage(QWidget):
                 border: 1px solid #3477A5;
             }
         """)
+
         return card
 
     def _populate_list(self, *_):
@@ -794,7 +1147,8 @@ class IncomingEmailsPage(QWidget):
 
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, message)
-            item.setSizeHint(QSize(0, 88))
+            item.setSizeHint(QSize(0, 91))
+
             self.messages_list.addItem(item)
             self.messages_list.setItemWidget(
                 item,
@@ -812,11 +1166,17 @@ class IncomingEmailsPage(QWidget):
             self.current_message = None
 
         self.messages_list.blockSignals(False)
+
         self._update_card_selection()
+        self._update_select_all_state()
+        self._update_delete_controls()
 
         displayed = self.messages_list.count()
+
         self.visible_count_label.setText(
-            f"{displayed} DISPLAYED" if query else f"{len(self.messages)} TOTAL"
+            f"{displayed} DISPLAYED"
+            if query
+            else f"{len(self.messages)} TOTAL"
         )
 
         self.empty_label.setVisible(displayed == 0)
@@ -838,11 +1198,15 @@ class IncomingEmailsPage(QWidget):
         else:
             self._clear_preview()
 
+        self._set_busy(bool(self.workers))
+
     def _update_card_selection(self):
         current_row = self.messages_list.currentRow()
+
         for row in range(self.messages_list.count()):
             item = self.messages_list.item(row)
             card = self.messages_list.itemWidget(item)
+
             if card is not None:
                 card.setProperty("selected", row == current_row)
                 card.style().unpolish(card)
@@ -850,17 +1214,114 @@ class IncomingEmailsPage(QWidget):
 
     def _on_message_selected(self, current, _previous):
         self._update_card_selection()
+
         if current is None:
             self.current_message = None
             self._clear_preview()
             return
 
         message = current.data(Qt.ItemDataRole.UserRole)
+
         if not isinstance(message, dict):
             return
 
         self.current_message = message
         self._show_preview(message)
+
+    # ---------------------------------------------------------
+    # CHECKBOX SELECTION
+    # ---------------------------------------------------------
+
+    def _visible_message_ids(self):
+        ids = []
+
+        for row in range(self.messages_list.count()):
+            item = self.messages_list.item(row)
+            message = item.data(Qt.ItemDataRole.UserRole)
+
+            if isinstance(message, dict):
+                message_id = self._message_id(message)
+
+                if message_id:
+                    ids.append(message_id)
+
+        return ids
+
+    def _on_message_checkbox_changed(self, message_id, checked):
+        if not message_id:
+            return
+
+        if checked:
+            self.selected_message_ids.add(message_id)
+        else:
+            self.selected_message_ids.discard(message_id)
+
+        self._update_select_all_state()
+        self._update_delete_controls()
+
+    def _on_select_all_toggled(self, checked):
+        visible_ids = self._visible_message_ids()
+
+        if checked:
+            self.selected_message_ids.update(visible_ids)
+        else:
+            self.selected_message_ids.difference_update(visible_ids)
+
+        # Update individual card checkboxes without recursively
+        # triggering selection callbacks.
+        for row in range(self.messages_list.count()):
+            item = self.messages_list.item(row)
+            message = item.data(Qt.ItemDataRole.UserRole)
+
+            if not isinstance(message, dict):
+                continue
+
+            message_id = self._message_id(message)
+            card = self.messages_list.itemWidget(item)
+
+            if card is None:
+                continue
+
+            checkbox = card.findChild(QCheckBox)
+
+            if checkbox is not None:
+                checkbox.blockSignals(True)
+                checkbox.setChecked(
+                    message_id in self.selected_message_ids
+                )
+                checkbox.blockSignals(False)
+
+        self._update_select_all_state()
+        self._update_delete_controls()
+
+    def _update_select_all_state(self):
+        visible_ids = self._visible_message_ids()
+
+        self.select_all_checkbox.blockSignals(True)
+
+        self.select_all_checkbox.setChecked(
+            bool(visible_ids)
+            and all(
+                message_id in self.selected_message_ids
+                for message_id in visible_ids
+            )
+        )
+
+        self.select_all_checkbox.blockSignals(False)
+
+    def _update_delete_controls(self):
+        busy = bool(self.workers)
+        has_selection = bool(self.selected_message_ids)
+
+        self.delete_selected_button.setEnabled(
+            not busy and has_selection
+        )
+        self.toolbar_delete_button.setEnabled(
+            not busy and has_selection
+        )
+        self.delete_all_button.setEnabled(
+            not busy and bool(self.messages)
+        )
 
     # ---------------------------------------------------------
     # PREVIEW
@@ -870,35 +1331,58 @@ class IncomingEmailsPage(QWidget):
         self.sender_label.setText(
             self._clean(message.get("sender")) or "Unknown sender"
         )
+
         self.recipient_label.setText(
             self._clean(message.get("to_recipients")) or "—"
         )
+
         self.subject_label.setText(
             self._clean(message.get("subject")) or "(No subject)"
         )
+
         self.date_label.setText(self._date_value(message))
+
         self.university_label.setText(
             self._clean(message.get("university_names")) or "Unmatched"
         )
-        self.cc_label.setText(self._clean(message.get("cc_recipients")) or "—")
-        self.bcc_label.setText(self._clean(message.get("bcc_recipients")) or "—")
+
+        self.cc_label.setText(
+            self._clean(message.get("cc_recipients")) or "—"
+        )
+
+        self.bcc_label.setText(
+            self._clean(message.get("bcc_recipients")) or "—"
+        )
+
         self.body_preview.setPlainText(
             self._clean(message.get("body"))
             or self._clean(message.get("snippet"))
             or "(This message has no readable plain-text body.)"
         )
 
-        self.copy_body_button.setEnabled(True)
-        self.copy_details_button.setEnabled(True)
+        busy = bool(self.workers)
+
+        self.copy_body_button.setEnabled(not busy)
+        self.copy_details_button.setEnabled(not busy)
+
         self.open_gmail_button.setEnabled(
-            bool(message.get("gmail_thread_id"))
+            not busy and bool(message.get("gmail_thread_id"))
         )
-        self.reply_button.setEnabled(self._can_reply(message) and not self.workers)
+
+        self.reply_button.setEnabled(
+            not busy and self._can_reply(message)
+        )
+
+        self.delete_email_button.setEnabled(not busy)
 
     def _clear_preview(self):
-        self.sender_label.setText("Select an email to view its sender.")
+        self.sender_label.setText(
+            "Select an email to view its sender."
+        )
         self.recipient_label.setText("—")
-        self.subject_label.setText("Select an incoming email to view its subject.")
+        self.subject_label.setText(
+            "Select an incoming email to view its subject."
+        )
         self.date_label.setText("—")
         self.university_label.setText("—")
         self.cc_label.setText("—")
@@ -910,25 +1394,283 @@ class IncomingEmailsPage(QWidget):
             self.copy_details_button,
             self.open_gmail_button,
             self.reply_button,
+            self.delete_email_button,
         ):
             button.setEnabled(False)
 
     # ---------------------------------------------------------
-    # ACTIONS
+    # DELETE CONFIRMATION
+    # ---------------------------------------------------------
+
+    def _confirm_trash(self, message_ids, title, description):
+        message_ids = list(dict.fromkeys(
+            str(message_id)
+            for message_id in message_ids
+            if message_id
+        ))
+
+        if not message_ids:
+            self._set_status(
+                "No valid emails were selected.",
+                "info",
+            )
+            return False
+
+        count = len(message_ids)
+
+        if count == 1:
+            details = (
+                "The selected email will be moved to Gmail Trash. "
+                "It will not be permanently deleted and can be restored "
+                "from Gmail Trash."
+            )
+        else:
+            details = (
+                f"{count} emails will be moved to Gmail Trash. "
+                "They will not be permanently deleted and can be restored "
+                "from Gmail Trash."
+            )
+
+        confirmation = AppConfirmationDialog(
+            title=title,
+            message=description,
+            confirm_text="Move to Trash",
+            cancel_text="Cancel",
+            danger=True,
+            parent=self,
+            details=details,
+        )
+
+        return (
+            confirmation.exec()
+            == QDialog.DialogCode.Accepted
+        )
+
+    def delete_current_message(self):
+        if self.workers:
+            return
+
+        message = self.current_message
+
+        if not message:
+            return
+
+        message_id = self._message_id(message)
+
+        if not message_id:
+            self._set_status(
+                "This email does not have a valid Gmail message ID.",
+                "error",
+            )
+            return
+
+        subject = self._clean(message.get("subject")) or "(No subject)"
+
+        if not self._confirm_trash(
+            [message_id],
+            "Move Email to Trash",
+            f"Are you sure you want to move this email to Gmail Trash?\n\n"
+            f"{subject}",
+        ):
+            return
+
+        self._run_worker(
+            "trash_message",
+            {"message_id": message_id},
+        )
+
+    def delete_selected_messages(self):
+        if self.workers:
+            return
+
+        message_ids = [
+            message_id
+            for message_id in self.selected_message_ids
+            if message_id
+        ]
+
+        if not message_ids:
+            self._set_status(
+                "Select at least one email before deleting.",
+                "info",
+            )
+            return
+
+        if not self._confirm_trash(
+            message_ids,
+            "Move Selected Emails to Trash",
+            f"Are you sure you want to move "
+            f"{len(message_ids)} selected emails to Gmail Trash?",
+        ):
+            return
+
+        self._run_worker(
+            "trash_messages",
+            {"message_ids": message_ids},
+        )
+
+    def delete_all_messages(self):
+        if self.workers:
+            return
+
+        # Delete All applies to every loaded incoming email,
+        # not just the currently visible search results.
+        message_ids = [
+            self._message_id(message)
+            for message in self.messages
+            if self._message_id(message)
+        ]
+
+        if not message_ids:
+            self._set_status(
+                "There are no incoming emails to delete.",
+                "info",
+            )
+            return
+
+        if not self._confirm_trash(
+            message_ids,
+            "Move All Incoming Emails to Trash",
+            f"Are you sure you want to move all "
+            f"{len(message_ids)} incoming emails to Gmail Trash?",
+        ):
+            return
+
+        self._run_worker(
+            "trash_messages",
+            {"message_ids": message_ids},
+        )
+
+    # ---------------------------------------------------------
+    # DELETE RESULT HANDLING
+    # ---------------------------------------------------------
+
+    def _remove_messages_from_page(self, succeeded_ids):
+        succeeded_ids = {
+            str(message_id)
+            for message_id in succeeded_ids
+            if message_id
+        }
+
+        if not succeeded_ids:
+            return
+
+        self.messages = [
+            message
+            for message in self.messages
+            if self._message_id(message) not in succeeded_ids
+        ]
+
+        self.selected_message_ids.difference_update(succeeded_ids)
+
+        current_id = self._message_id(self.current_message or {})
+
+        if current_id in succeeded_ids:
+            self.current_message = None
+
+        self._populate_list()
+
+    def _handle_single_delete_success(self, result):
+        if not isinstance(result, dict):
+            self._set_status(
+                "Gmail reported an unexpected deletion response.",
+                "error",
+            )
+            return
+
+        message_id = str(result.get("message_id") or "")
+
+        if not message_id or not result.get("trashed", True):
+            self._set_status(
+                "Gmail did not confirm that the email was moved to Trash.",
+                "error",
+            )
+            return
+
+        self._remove_messages_from_page([message_id])
+
+        self._set_status(
+            "Email successfully moved to Gmail Trash.",
+            "success",
+        )
+
+    def _handle_bulk_delete_success(self, result):
+        if not isinstance(result, dict):
+            self._set_status(
+                "Gmail returned an unexpected bulk deletion response.",
+                "error",
+            )
+            return
+
+        succeeded = result.get("succeeded", [])
+        failed = result.get("failed", [])
+
+        if not isinstance(succeeded, list):
+            succeeded = []
+
+        if not isinstance(failed, list):
+            failed = []
+
+        self._remove_messages_from_page(succeeded)
+
+        # Failed messages remain in the local list and retain
+        # their selection so they can be retried.
+        failed_ids = {
+            str(item.get("message_id"))
+            for item in failed
+            if isinstance(item, dict) and item.get("message_id")
+        }
+
+        self.selected_message_ids.update(failed_ids)
+
+        if failed:
+            error_details = "; ".join(
+                f"{item.get('message_id', 'Unknown ID')}: "
+                f"{item.get('error', 'Unknown error')}"
+                for item in failed
+                if isinstance(item, dict)
+            )
+
+            self._set_status(
+                f"{len(succeeded)} emails moved to Trash; "
+                f"{len(failed)} failed. Failed messages remain available. "
+                f"{error_details}",
+                "error",
+            )
+        elif succeeded:
+            self._set_status(
+                f"{len(succeeded)} emails successfully moved to Gmail Trash.",
+                "success",
+            )
+        else:
+            self._set_status(
+                "No emails were moved to Gmail Trash.",
+                "error",
+            )
+
+        self._populate_list()
+        self._set_busy(bool(self.workers))
+
+    # ---------------------------------------------------------
+    # REPLY AND EMAIL ACTIONS
     # ---------------------------------------------------------
 
     @staticmethod
     def _extract_email_address(value):
         text = str(value or "").strip()
+
         if "<" in text and ">" in text:
             return text.rsplit("<", 1)[-1].split(">", 1)[0].strip()
+
         if "@" in text and " " not in text:
             return text
+
         return ""
 
     def _can_reply(self, message):
         if not isinstance(message, dict):
             return False
+
         return bool(
             message.get("gmail_thread_id")
             and self._extract_email_address(message.get("sender"))
@@ -951,15 +1693,19 @@ class IncomingEmailsPage(QWidget):
             parent=self,
         )
 
-        dialog.draft_created.connect(self._on_reply_draft_created)
+        dialog.draft_created.connect(
+            self._on_reply_draft_created
+        )
         dialog.exec()
 
     def open_gmail_conversation(self):
         message = self.current_message
+
         if not message:
             return
 
         thread_id = self._clean(message.get("gmail_thread_id"))
+
         if not thread_id:
             self._set_status(
                 "This email does not have a Gmail thread ID.",
@@ -970,6 +1716,7 @@ class IncomingEmailsPage(QWidget):
         url = QUrl(
             f"https://mail.google.com/mail/u/0/#all/{thread_id}"
         )
+
         if not QDesktopServices.openUrl(url):
             self._set_status(
                 "Could not open the Gmail conversation in your browser.",
@@ -979,14 +1726,20 @@ class IncomingEmailsPage(QWidget):
     def copy_body(self):
         if not self.current_message:
             return
+
         QApplication.clipboard().setText(
             self._clean(self.current_message.get("body"))
             or self._clean(self.current_message.get("snippet"))
         )
-        self._set_status("Email body copied to clipboard.", "success")
+
+        self._set_status(
+            "Email body copied to clipboard.",
+            "success",
+        )
 
     def copy_details(self):
         message = self.current_message
+
         if not message:
             return
 
@@ -998,12 +1751,19 @@ class IncomingEmailsPage(QWidget):
             f"Received: {self._date_value(message)}\n"
             f"University: {self._clean(message.get('university_names'))}\n"
             f"Subject: {self._clean(message.get('subject'))}\n"
-            f"Gmail Message ID: {self._clean(message.get('gmail_message_id'))}\n"
-            f"Gmail Thread ID: {self._clean(message.get('gmail_thread_id'))}\n\n"
+            f"Gmail Message ID: "
+            f"{self._clean(message.get('gmail_message_id'))}\n"
+            f"Gmail Thread ID: "
+            f"{self._clean(message.get('gmail_thread_id'))}\n\n"
             f"{self._clean(message.get('body'))}"
         )
+
         QApplication.clipboard().setText(details)
-        self._set_status("Email details copied to clipboard.", "success")
+
+        self._set_status(
+            "Email details copied to clipboard.",
+            "success",
+        )
 
     def _on_reply_draft_created(self, draft):
         draft_id = draft.get("id", "unknown")

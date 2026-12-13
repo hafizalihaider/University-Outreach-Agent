@@ -1,26 +1,21 @@
+
 """
 Draft Emails page for University Outreach Agent.
 
-The page displays drafts stored in the connected Gmail account. Gmail
-remains the source of truth, and all Gmail operations execute in background
-workers.
+Features:
+- Load and preview Gmail drafts.
+- Search drafts by recipient, subject, or university.
+- Select drafts using visible checkboxes.
+- Select All / Deselect All.
+- Delete button directly deletes checked drafts, or the
+  currently highlighted draft when no checkboxes are checked.
+- No Delete All option.
+- Permanently delete drafts through Gmail.
+- Process multiple deletions sequentially.
+- Preserve the existing send-draft workflow and database integration.
 
-Design:
-- Uses the application's existing shared page header; this widget does not
-  create another page heading.
-- One integrated rounded container holds the search field, refresh button,
-  Gmail status, draft list, and email preview.
-- Drafts are presented as stacked cards rather than a table.
-- The count beside YOUR DRAFTS shows the total when search is empty and the
-  filtered count while a search is active.
-
-Sending a draft:
-1. Requires explicit user confirmation.
-2. Sends the existing Gmail draft.
-3. Updates the associated university only after Gmail confirms success.
-4. Never retries a send because of a local database failure.
-
-The GmailDraftsPage alias is retained for compatibility with existing imports.
+Gmail remains the source of truth. A draft is removed from the
+local list only after Gmail confirms successful deletion.
 """
 
 from __future__ import annotations
@@ -53,13 +48,101 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QAbstractItemView,
     QDialog,
+    QCheckBox,
 )
 
 
+# =============================================================
+# CHECKBOX WITH EXPLICIT WHITE TICK
+# =============================================================
+
+class VisibleCheckBox(QCheckBox):
+    """
+    Draw a visible white tick inside the checkbox when checked.
+
+    The checkmark is painted manually so custom QSS styling
+    cannot hide the native platform checkbox indicator.
+    """
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+
+        if not self.isChecked():
+            return
+
+        option_rect = self.rect()
+
+        # Match the indicator position used by the checkbox style.
+        indicator_x = option_rect.left()
+        indicator_y = option_rect.top()
+
+        # For text-bearing checkboxes, Qt places the indicator
+        # before the text. The style indicator rectangle gives
+        # its actual position.
+        from PySide6.QtWidgets import QStyle, QStyleOptionButton
+
+        option = QStyleOptionButton()
+        option.initFrom(self)
+
+        indicator_rect = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator,
+            option,
+            self,
+        )
+
+        if not indicator_rect.isValid():
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing,
+            True,
+        )
+
+        pen = QPen(QColor("#FFFFFF"), 2.1)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        left = indicator_rect.left()
+        top = indicator_rect.top()
+
+        painter.drawLine(
+            QPointF(left + 3.5, top + 7.5),
+            QPointF(left + 6.5, top + 10.5),
+        )
+
+        painter.drawLine(
+            QPointF(left + 6.5, top + 10.5),
+            QPointF(left + 12.0, top + 4.5),
+        )
+
+        painter.end()
+
+
 class DraftEmailsPage(QWidget):
-    """Display, preview, send, and delete draft emails stored in Gmail."""
+    """Display, preview, send, and delete Gmail draft emails."""
 
     activity_requested = Signal(str, str, dict)
+
+    OUTER_BACKGROUND = "#0B1422"
+    PANEL_BACKGROUND = "#111F32"
+    INPUT_BACKGROUND = "#14243A"
+    BODY_BACKGROUND = "#0B1829"
+
+    BORDER_COLOR = "#263B53"
+    SELECTED_BORDER = "#3477A5"
+    SELECTED_BACKGROUND = "#1B3854"
+
+    PRIMARY_BLUE = "#1769A5"
+    PRIMARY_HOVER = "#207DBE"
+
+    TEXT_PRIMARY = "#EAF2FC"
+    TEXT_SECONDARY = "#D5E0EE"
+    TEXT_MUTED = "#8299B3"
+    ACCENT_CYAN = "#70D1FF"
 
     # ---------------------------------------------------------
     # INITIALIZATION
@@ -82,45 +165,40 @@ class DraftEmailsPage(QWidget):
         self._pending_send_context = None
         self._refresh_after_send = False
 
+        self._selected_draft_ids: set[str] = set()
+
+        self._pending_bulk_delete_ids: list[str] = []
+        self._bulk_delete_total = 0
+        self._bulk_delete_success = 0
+        self._bulk_delete_failed: list[str] = []
+        self._bulk_delete_active = False
+
         self._build_ui()
-        self._set_status("Connect Gmail to load your draft emails.", "info")
+
+        self._set_status(
+            "Connect Gmail to load your draft emails.",
+            "info",
+        )
 
     # ---------------------------------------------------------
-    # COLORS
-    # ---------------------------------------------------------
-
-    OUTER_BACKGROUND = "#0B1422"
-    PANEL_BACKGROUND = "#111F32"
-    INPUT_BACKGROUND = "#14243A"
-    BODY_BACKGROUND = "#0B1829"
-
-    BORDER_COLOR = "#263B53"
-    SELECTED_BORDER = "#3477A5"
-    SELECTED_BACKGROUND = "#1B3854"
-
-    PRIMARY_BLUE = "#1769A5"
-    PRIMARY_HOVER = "#207DBE"
-
-    TEXT_PRIMARY = "#EAF2FC"
-    TEXT_SECONDARY = "#D5E0EE"
-    TEXT_MUTED = "#8299B3"
-    ACCENT_CYAN = "#70D1FF"
-
-    # ---------------------------------------------------------
-    # ICONS
+    # ICON HELPERS
     # ---------------------------------------------------------
 
     @staticmethod
     def _icon_from_painter(draw_callback, color="#A9C0D8"):
-        """Create a small, crisp vector-style QIcon without external assets."""
         pixmap = QPixmap(24, 24)
         pixmap.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing,
+            True,
+        )
+
         pen = QPen(QColor(color), 1.8)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -133,18 +211,23 @@ class DraftEmailsPage(QWidget):
     def _search_icon(cls):
         def draw(painter):
             painter.drawEllipse(QRectF(4.0, 4.0, 11.5, 11.5))
-            painter.drawLine(QPointF(14.7, 14.7), QPointF(20.0, 20.0))
+            painter.drawLine(
+                QPointF(14.7, 14.7),
+                QPointF(20.0, 20.0),
+            )
 
         return cls._icon_from_painter(draw, "#8FA8C4")
 
     @classmethod
     def _refresh_icon(cls):
         def draw(painter):
-            # Upper/right arc.
+            rect = QRectF(4.0, 4.0, 16.0, 16.0)
+
             path = QPainterPath()
-            path.arcMoveTo(QRectF(4.0, 4.0, 16.0, 16.0), 45)
-            path.arcTo(QRectF(4.0, 4.0, 16.0, 16.0), 45, 145)
+            path.arcMoveTo(rect, 45)
+            path.arcTo(rect, 45, 145)
             painter.drawPath(path)
+
             painter.drawPolygon(
                 QPolygonF([
                     QPointF(18.8, 3.5),
@@ -153,11 +236,11 @@ class DraftEmailsPage(QWidget):
                 ])
             )
 
-            # Lower/left arc and arrow head.
             path2 = QPainterPath()
-            path2.arcMoveTo(QRectF(4.0, 4.0, 16.0, 16.0), 225)
-            path2.arcTo(QRectF(4.0, 4.0, 16.0, 16.0), 225, 145)
+            path2.arcMoveTo(rect, 225)
+            path2.arcTo(rect, 225, 145)
             painter.drawPath(path2)
+
             painter.drawPolygon(
                 QPolygonF([
                     QPointF(5.2, 20.5),
@@ -165,6 +248,20 @@ class DraftEmailsPage(QWidget):
                     QPointF(9.2, 16.5),
                 ])
             )
+
+        return cls._icon_from_painter(draw, "#FFFFFF")
+
+    @classmethod
+    def _delete_icon(cls):
+        def draw(painter):
+            painter.drawLine(QPointF(5, 7), QPointF(19, 7))
+            painter.drawLine(QPointF(9, 7), QPointF(9.5, 19))
+            painter.drawLine(QPointF(14.5, 7), QPointF(14, 19))
+            painter.drawLine(QPointF(7, 7), QPointF(8, 21))
+            painter.drawLine(QPointF(17, 7), QPointF(16, 21))
+            painter.drawLine(QPointF(8, 21), QPointF(16, 21))
+            painter.drawLine(QPointF(9, 4), QPointF(15, 4))
+            painter.drawLine(QPointF(12, 4), QPointF(12, 2.5))
 
         return cls._icon_from_painter(draw, "#FFFFFF")
 
@@ -217,8 +314,12 @@ class DraftEmailsPage(QWidget):
                     font-size: 11px;
                     font-weight: 700;
                 }
-                QPushButton:hover { background-color: #65303E; }
-                QPushButton:pressed { background-color: #391A23; }
+                QPushButton:hover {
+                    background-color: #65303E;
+                }
+                QPushButton:pressed {
+                    background-color: #391A23;
+                }
                 QPushButton:disabled {
                     background-color: #26313F;
                     color: #71849A;
@@ -235,11 +336,41 @@ class DraftEmailsPage(QWidget):
                 font-size: 11px;
                 font-weight: 700;
             }
-            QPushButton:hover { background-color: #207DBE; }
-            QPushButton:pressed { background-color: #125685; }
+            QPushButton:hover {
+                background-color: #207DBE;
+            }
+            QPushButton:pressed {
+                background-color: #125685;
+            }
             QPushButton:disabled {
                 background-color: #26364A;
                 color: #71849A;
+            }
+        """
+
+    @staticmethod
+    def _checkbox_style():
+        return """
+            QCheckBox {
+                color: #AFC3D9;
+                font-size: 10px;
+                font-weight: 700;
+                spacing: 6px;
+                background: transparent;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid #526A84;
+                border-radius: 4px;
+                background: #14243A;
+            }
+            QCheckBox::indicator:checked {
+                background: #1769A5;
+                border: 1px solid #70D1FF;
+            }
+            QCheckBox:disabled {
+                color: #60758C;
             }
         """
 
@@ -254,8 +385,6 @@ class DraftEmailsPage(QWidget):
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(0)
 
-        # One outer container. The shared application header is outside
-        # this widget, so no second page title is created here.
         container = QFrame()
         container.setObjectName("DraftEmailsContainer")
         container.setStyleSheet("""
@@ -271,7 +400,7 @@ class DraftEmailsPage(QWidget):
         root.setSpacing(11)
 
         # -----------------------------------------------------
-        # INTEGRATED SEARCH + REFRESH ROW
+        # TOOLBAR
         # -----------------------------------------------------
 
         toolbar = QHBoxLayout()
@@ -282,8 +411,6 @@ class DraftEmailsPage(QWidget):
         self.search_input.setPlaceholderText(
             "Search recipient, subject, or university..."
         )
-        # Lock both controls to the same height; minimum-height alone can
-        # allow Qt style metrics to make the button render taller/shorter.
         self.search_input.setFixedHeight(50)
         self.search_input.setClearButtonEnabled(True)
         self.search_input.addAction(
@@ -312,12 +439,13 @@ class DraftEmailsPage(QWidget):
             }
         """)
 
-        self.refresh_button = QPushButton("Refresh Drafts")
+        self.refresh_button = QPushButton("Refresh")
         self.refresh_button.setObjectName("DraftRefreshButton")
-        self.refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
         self.refresh_button.setFixedHeight(50)
-        self.refresh_button.setMinimumWidth(138)
-        self.refresh_button.setMaximumHeight(50)
+        self.refresh_button.setMinimumWidth(120)
         self.refresh_button.setIcon(self._refresh_icon())
         self.refresh_button.setIconSize(QSize(16, 16))
         self.refresh_button.setStyleSheet("""
@@ -329,7 +457,6 @@ class DraftEmailsPage(QWidget):
                 padding: 0px 13px;
                 font-size: 12px;
                 font-weight: 700;
-                text-align: center;
             }
             QPushButton#DraftRefreshButton:hover {
                 background-color: #207DBE;
@@ -344,12 +471,48 @@ class DraftEmailsPage(QWidget):
         """)
         self.refresh_button.clicked.connect(self.refresh)
 
+        self.delete_menu_button = QPushButton("Delete")
+        self.delete_menu_button.setObjectName("DraftDeleteButton")
+        self.delete_menu_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.delete_menu_button.setFixedHeight(50)
+        self.delete_menu_button.setMinimumWidth(105)
+        self.delete_menu_button.setIcon(self._delete_icon())
+        self.delete_menu_button.setIconSize(QSize(16, 16))
+        self.delete_menu_button.setStyleSheet("""
+            QPushButton#DraftDeleteButton {
+                background-color: #48212C;
+                color: #FF9AA8;
+                border: none;
+                border-radius: 12px;
+                padding: 0px 13px;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QPushButton#DraftDeleteButton:hover {
+                background-color: #65303E;
+            }
+            QPushButton#DraftDeleteButton:pressed {
+                background-color: #391A23;
+            }
+            QPushButton#DraftDeleteButton:disabled {
+                background-color: #26313F;
+                color: #71849A;
+            }
+        """)
+        self.delete_menu_button.clicked.connect(
+            self._delete_from_toolbar
+        )
+
         toolbar.addWidget(self.search_input, 1)
         toolbar.addWidget(self.refresh_button)
+        toolbar.addWidget(self.delete_menu_button)
+
         root.addLayout(toolbar)
 
         # -----------------------------------------------------
-        # GMAIL COMMUNICATION STATUS
+        # GMAIL STATUS
         # -----------------------------------------------------
 
         status_row = QHBoxLayout()
@@ -366,7 +529,9 @@ class DraftEmailsPage(QWidget):
             }
         """)
 
-        self.status_label = QLabel("Connect Gmail to load your draft emails.")
+        self.status_label = QLabel(
+            "Connect Gmail to load your draft emails."
+        )
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("""
             QLabel {
@@ -382,7 +547,7 @@ class DraftEmailsPage(QWidget):
         root.addLayout(status_row)
 
         # -----------------------------------------------------
-        # MAIN TWO-PANEL SPLITTER
+        # MAIN SPLITTER
         # -----------------------------------------------------
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -396,7 +561,7 @@ class DraftEmailsPage(QWidget):
         """)
 
         # -----------------------------------------------------
-        # LEFT PANEL: YOUR DRAFTS
+        # LEFT PANEL
         # -----------------------------------------------------
 
         list_panel = self._panel()
@@ -418,9 +583,23 @@ class DraftEmailsPage(QWidget):
             }
         """)
 
-        # Small, dynamic badge: TOTAL with no search; DISPLAYED with search.
+        self.select_all_checkbox = VisibleCheckBox("Select All")
+        self.select_all_checkbox.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.select_all_checkbox.setStyleSheet(
+            self._checkbox_style()
+        )
+        self.select_all_checkbox.setTristate(False)
+        self.select_all_checkbox.setEnabled(False)
+        self.select_all_checkbox.stateChanged.connect(
+            self._on_select_all_changed
+        )
+
         self.visible_count_label = QLabel("0 TOTAL")
-        self.visible_count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.visible_count_label.setAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
         self.visible_count_label.setMinimumWidth(75)
         self.visible_count_label.setStyleSheet("""
             QLabel {
@@ -436,7 +615,9 @@ class DraftEmailsPage(QWidget):
 
         list_header.addWidget(list_title)
         list_header.addStretch()
+        list_header.addWidget(self.select_all_checkbox)
         list_header.addWidget(self.visible_count_label)
+
         list_layout.addLayout(list_header)
 
         self.drafts_list = QListWidget()
@@ -456,28 +637,29 @@ class DraftEmailsPage(QWidget):
         self.drafts_list.setMouseTracking(True)
         self.drafts_list.viewport().setAutoFillBackground(True)
         self.drafts_list.viewport().setMouseTracking(True)
-        self.drafts_list.setStyleSheet(f"""
-            QListWidget#DraftCardsList {{
-                background-color: {self.PANEL_BACKGROUND};
+        self.drafts_list.setStyleSheet("""
+            QListWidget#DraftCardsList {
+                background-color: #111F32;
                 border: none;
                 outline: none;
                 padding: 0px;
-            }}
-            QListWidget#DraftCardsList::viewport {{
-                background-color: {self.PANEL_BACKGROUND};
+            }
+            QListWidget#DraftCardsList::viewport {
+                background-color: #111F32;
                 border: none;
-            }}
-            QListWidget#DraftCardsList::item {{
-                background-color: {self.PANEL_BACKGROUND};
+            }
+            QListWidget#DraftCardsList::item {
+                background-color: #111F32;
                 border: none;
                 padding: 0px;
-            }}
+            }
             QListWidget#DraftCardsList::item:hover,
-            QListWidget#DraftCardsList::item:selected {{
-                background-color: {self.PANEL_BACKGROUND};
+            QListWidget#DraftCardsList::item:selected {
+                background-color: #111F32;
                 border: none;
-            }}
+            }
         """)
+
         self.drafts_list.currentItemChanged.connect(
             self._on_draft_selected
         )
@@ -505,7 +687,7 @@ class DraftEmailsPage(QWidget):
         splitter.addWidget(list_panel)
 
         # -----------------------------------------------------
-        # RIGHT PANEL: EMAIL PREVIEW
+        # RIGHT PANEL: PREVIEW
         # -----------------------------------------------------
 
         preview_panel = self._panel()
@@ -528,7 +710,9 @@ class DraftEmailsPage(QWidget):
         """)
 
         self.preview_badge = QLabel("DRAFT EMAIL")
-        self.preview_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_badge.setAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
         self.preview_badge.setStyleSheet("""
             QLabel {
                 color: #35A5FF;
@@ -544,9 +728,12 @@ class DraftEmailsPage(QWidget):
         preview_header.addWidget(preview_title)
         preview_header.addStretch()
         preview_header.addWidget(self.preview_badge)
+
         preview_layout.addLayout(preview_header)
 
-        preview_layout.addWidget(self._preview_field_label("RECIPIENT"))
+        preview_layout.addWidget(
+            self._preview_field_label("RECIPIENT")
+        )
 
         self.recipient_label = QLabel("No recipient selected.")
         self.recipient_label.setWordWrap(True)
@@ -560,9 +747,13 @@ class DraftEmailsPage(QWidget):
         """)
         preview_layout.addWidget(self.recipient_label)
 
-        preview_layout.addWidget(self._preview_field_label("SUBJECT"))
+        preview_layout.addWidget(
+            self._preview_field_label("SUBJECT")
+        )
 
-        self.subject_label = QLabel("Select a draft email to view its subject.")
+        self.subject_label = QLabel(
+            "Select a draft email to view its subject."
+        )
         self.subject_label.setWordWrap(True)
         self.subject_label.setStyleSheet("""
             QLabel {
@@ -575,7 +766,9 @@ class DraftEmailsPage(QWidget):
         """)
         preview_layout.addWidget(self.subject_label)
 
-        preview_layout.addWidget(self._preview_field_label("LAST SAVED"))
+        preview_layout.addWidget(
+            self._preview_field_label("LAST SAVED")
+        )
 
         self.date_label = QLabel("—")
         self.date_label.setStyleSheet("""
@@ -596,7 +789,9 @@ class DraftEmailsPage(QWidget):
         )
         preview_layout.addWidget(separator)
 
-        preview_layout.addWidget(self._preview_field_label("MESSAGE BODY"))
+        preview_layout.addWidget(
+            self._preview_field_label("MESSAGE BODY")
+        )
 
         self.body_preview = QTextEdit()
         self.body_preview.setObjectName("DraftMessageBody")
@@ -618,7 +813,7 @@ class DraftEmailsPage(QWidget):
         preview_layout.addWidget(self.body_preview, 1)
 
         # -----------------------------------------------------
-        # BOTTOM ACTION BUTTONS
+        # PREVIEW ACTIONS
         # -----------------------------------------------------
 
         action_row = QHBoxLayout()
@@ -629,17 +824,22 @@ class DraftEmailsPage(QWidget):
             "danger",
         )
         self.delete_button.setEnabled(False)
-        self.delete_button.clicked.connect(self._delete_selected_draft)
+        self.delete_button.clicked.connect(
+            self._delete_selected_draft
+        )
 
         self.send_button = self._make_action_button(
             "Send Email",
             "primary",
         )
         self.send_button.setEnabled(False)
-        self.send_button.clicked.connect(self._send_selected_draft)
+        self.send_button.clicked.connect(
+            self._send_selected_draft
+        )
 
         action_row.addWidget(self.delete_button, 1)
         action_row.addWidget(self.send_button, 1)
+
         preview_layout.addLayout(action_row)
 
         splitter.addWidget(preview_panel)
@@ -661,6 +861,7 @@ class DraftEmailsPage(QWidget):
             "success": "#65C7D9",
             "error": "#FF788B",
         }
+
         color = colors.get(state, colors["info"])
 
         self.status_label.setText(message)
@@ -672,6 +873,7 @@ class DraftEmailsPage(QWidget):
                 border: none;
             }}
         """)
+
         self.status_dot.setStyleSheet(f"""
             QLabel {{
                 color: {color};
@@ -711,9 +913,13 @@ class DraftEmailsPage(QWidget):
 
         self.workers.append(worker)
         self._set_busy(True)
-        self._set_status("Communicating with Gmail...", "loading")
-        worker.start()
 
+        self._set_status(
+            "Communicating with Gmail...",
+            "loading",
+        )
+
+        worker.start()
         return True
 
     def _release_worker(self, worker):
@@ -722,8 +928,10 @@ class DraftEmailsPage(QWidget):
 
         self._set_busy(bool(self.workers))
 
-        # Gmail has confirmed the send/create operation. Refresh only after
-        # the worker has completed and released the busy state.
+        if not self.workers and self._bulk_delete_active:
+            self._start_next_bulk_delete()
+            return
+
         if not self.workers and self._refresh_after_send:
             self._refresh_after_send = False
             self.refresh()
@@ -733,21 +941,42 @@ class DraftEmailsPage(QWidget):
         self.search_input.setEnabled(not busy)
         self.drafts_list.setEnabled(not busy)
 
+        self.select_all_checkbox.setEnabled(
+            not busy and bool(self.drafts)
+        )
+
+        self.delete_menu_button.setEnabled(
+            not busy and bool(self.drafts)
+        )
+
         self.delete_button.setEnabled(
             not busy and self.current_draft is not None
         )
+
         self.send_button.setEnabled(
             not busy
             and self.current_draft is not None
             and bool(self.current_draft.get("body"))
         )
 
+        for row in range(self.drafts_list.count()):
+            item = self.drafts_list.item(row)
+            card = self.drafts_list.itemWidget(item)
+
+            checkbox = getattr(
+                card,
+                "selection_checkbox",
+                None,
+            ) if card else None
+
+            if checkbox:
+                checkbox.setEnabled(not busy)
+
     # ---------------------------------------------------------
     # DATABASE INTEGRATION
     # ---------------------------------------------------------
 
     def _get_database(self):
-        """Return the shared database, creating it only when necessary."""
         if self.database is not None:
             return self.database
 
@@ -762,7 +991,6 @@ class DraftEmailsPage(QWidget):
         message_id: str,
         recipient: str,
     ):
-        """Record a send that Gmail has already confirmed."""
         database = self._get_database()
 
         return database.record_gmail_draft_sent(
@@ -776,7 +1004,7 @@ class DraftEmailsPage(QWidget):
     # ---------------------------------------------------------
 
     def refresh(self):
-        if self.workers:
+        if self.workers or self._bulk_delete_active:
             return
 
         self._run_worker(
@@ -785,12 +1013,101 @@ class DraftEmailsPage(QWidget):
         )
 
     # ---------------------------------------------------------
+    # CHECKBOX SELECTION
+    # ---------------------------------------------------------
+
+    def _on_draft_checkbox_changed(self, draft_id, checked):
+        draft_id = str(draft_id)
+
+        if checked:
+            self._selected_draft_ids.add(draft_id)
+        else:
+            self._selected_draft_ids.discard(draft_id)
+
+        self._update_select_all_checkbox()
+
+    def _on_select_all_changed(self, state):
+        should_select = (
+            state == Qt.CheckState.Checked.value
+        )
+
+        if should_select:
+            self._selected_draft_ids = {
+                str(draft.get("id"))
+                for draft in self.drafts
+                if draft.get("id")
+            }
+        else:
+            self._selected_draft_ids.clear()
+
+        self._refresh_card_checkboxes()
+        self._update_select_all_checkbox()
+
+    def _update_select_all_checkbox(self):
+        valid_ids = {
+            str(draft.get("id"))
+            for draft in self.drafts
+            if draft.get("id")
+        }
+
+        all_selected = (
+            bool(valid_ids)
+            and valid_ids.issubset(self._selected_draft_ids)
+        )
+
+        self.select_all_checkbox.blockSignals(True)
+        self.select_all_checkbox.setChecked(all_selected)
+        self.select_all_checkbox.blockSignals(False)
+
+        self.select_all_checkbox.setEnabled(
+            bool(valid_ids) and not self.workers
+        )
+
+    def _refresh_card_checkboxes(self):
+        for row in range(self.drafts_list.count()):
+            item = self.drafts_list.item(row)
+            card = self.drafts_list.itemWidget(item)
+
+            if card is None:
+                continue
+
+            checkbox = getattr(
+                card,
+                "selection_checkbox",
+                None,
+            )
+
+            if checkbox is None:
+                continue
+
+            draft = item.data(Qt.ItemDataRole.UserRole) or {}
+            draft_id = str(draft.get("id") or "")
+
+            checkbox.blockSignals(True)
+            checkbox.setChecked(
+                draft_id in self._selected_draft_ids
+            )
+            checkbox.blockSignals(False)
+
+    # ---------------------------------------------------------
     # WORKER SUCCESS HANDLER
     # ---------------------------------------------------------
 
     def _on_operation_succeeded(self, operation, result):
+
         if operation == "list_drafts":
             self.drafts = result or []
+
+            valid_ids = {
+                str(draft.get("id"))
+                for draft in self.drafts
+                if draft.get("id")
+            }
+
+            self._selected_draft_ids.intersection_update(
+                valid_ids
+            )
+
             self.current_draft = None
             self._loading_preview_id = None
 
@@ -805,6 +1122,7 @@ class DraftEmailsPage(QWidget):
         elif operation == "get_draft":
             if not isinstance(result, dict):
                 self._loading_preview_id = None
+
                 self._set_status(
                     "Gmail returned an invalid draft email preview.",
                     "error",
@@ -819,29 +1137,38 @@ class DraftEmailsPage(QWidget):
                     break
 
             selected_item = self.drafts_list.currentItem()
+
             if selected_item is not None:
-                selected_id = selected_item.data(
-                    Qt.ItemDataRole.UserRole
-                ).get("id")
-                if selected_id == result.get("id"):
+                selected_draft = (
+                    selected_item.data(Qt.ItemDataRole.UserRole) or {}
+                )
+
+                if selected_draft.get("id") == result.get("id"):
                     selected_item.setData(
                         Qt.ItemDataRole.UserRole,
                         result,
                     )
 
             self._loading_preview_id = None
+
             self._set_status(
                 "Complete draft email loaded from Gmail.",
                 "success",
             )
 
         elif operation == "delete_draft":
-            deleted_id = self._pending_delete_id
+            deleted_id = str(self._pending_delete_id or "")
 
-            self.drafts = [
-                draft for draft in self.drafts
-                if draft.get("id") != deleted_id
-            ]
+            if deleted_id:
+                self.drafts = [
+                    draft for draft in self.drafts
+                    if str(draft.get("id")) != deleted_id
+                ]
+
+                self._selected_draft_ids.discard(deleted_id)
+
+                if self._bulk_delete_active:
+                    self._bulk_delete_success += 1
 
             self._pending_delete_id = None
             self.current_draft = None
@@ -849,16 +1176,23 @@ class DraftEmailsPage(QWidget):
             self._populate_list()
             self._clear_preview()
 
-            self._set_status(
-                "Draft email deleted from Gmail.",
-                "success",
-            )
+            if self._bulk_delete_active:
+                self._set_status(
+                    f"Deleted {self._bulk_delete_success} of "
+                    f"{self._bulk_delete_total} selected drafts...",
+                    "loading",
+                )
+            else:
+                self._set_status(
+                    "Draft email permanently deleted from Gmail.",
+                    "success",
+                )
 
-            self.activity_requested.emit(
-                "Draft Email Deleted",
-                "A draft email was permanently deleted from Gmail.",
-                {"gmail_draft_id": deleted_id},
-            )
+                self.activity_requested.emit(
+                    "Draft Email Deleted",
+                    "A draft email was permanently deleted from Gmail.",
+                    {"gmail_draft_id": deleted_id},
+                )
 
         elif operation == "send_draft":
             self._handle_successful_send(result)
@@ -871,144 +1205,27 @@ class DraftEmailsPage(QWidget):
             self._refresh_after_send = True
 
     # ---------------------------------------------------------
-    # HANDLE SUCCESSFUL SEND
-    # ---------------------------------------------------------
-
-    def _handle_successful_send(self, result):
-        """Record Gmail's confirmed send; never issue another send here."""
-        if not isinstance(result, dict) or not result.get("success"):
-            self._pending_send_context = None
-            self._set_status(
-                "Gmail did not confirm the send. Check Gmail Sent before "
-                "attempting to send this draft email again.",
-                "error",
-            )
-            return
-
-        sent_draft_id = result.get("draft_id")
-        sent_message_id = result.get("message_id")
-
-        context = self._pending_send_context or {}
-        recipient = context.get("recipient", "")
-        subject = context.get("subject", "(No subject)")
-
-        # Gmail has confirmed success. Remove it from this draft list even
-        # if the subsequent local database operation fails.
-        self.drafts = [
-            draft for draft in self.drafts
-            if draft.get("id") != sent_draft_id
-        ]
-
-        self.current_draft = None
-        self._populate_list()
-        self._clear_preview()
-
-        self._pending_send_context = None
-        self._refresh_after_send = True
-
-        if not sent_message_id:
-            self._set_status(
-                "Gmail confirmed the send but returned no message ID. "
-                "The university status was not updated.",
-                "error",
-            )
-            return
-
-        try:
-            database_result = self._record_successful_send(
-                draft_id=sent_draft_id,
-                message_id=sent_message_id,
-                recipient=recipient,
-            )
-
-            if not isinstance(database_result, dict):
-                raise RuntimeError(
-                    "The database returned an invalid send-record result."
-                )
-
-            if database_result.get("success"):
-                university_name = database_result.get("university_name")
-                status = database_result.get("status")
-                status_updated = database_result.get(
-                    "status_updated",
-                    False,
-                )
-
-                if university_name and status_updated:
-                    self._set_status(
-                        f"Draft email sent successfully to {university_name}. "
-                        f"University status updated to {status}.",
-                        "success",
-                    )
-                elif university_name:
-                    self._set_status(
-                        f"Draft email sent successfully to {university_name}. "
-                        f"Existing university status preserved: {status}.",
-                        "success",
-                    )
-                else:
-                    self._set_status(
-                        "Gmail confirmed that the draft email was sent and "
-                        "the send was recorded.",
-                        "success",
-                    )
-
-                # record_gmail_draft_sent() already writes the successful
-                # send activity record. Do not create a duplicate event.
-                return
-
-            reason = database_result.get(
-                "reason",
-                "No unique university association was found.",
-            )
-
-            self._set_status(
-                "Draft email sent successfully through Gmail, but the "
-                f"university status was not updated: {reason}",
-                "error",
-            )
-
-            self.activity_requested.emit(
-                "Draft Email Sent",
-                "Gmail confirmed that a draft email was sent, but no unique "
-                "university record could be updated.",
-                {
-                    "gmail_draft_id": sent_draft_id,
-                    "gmail_message_id": sent_message_id,
-                    "recipient": recipient,
-                    "subject": subject,
-                    "database_result": database_result,
-                },
-            )
-
-        except Exception as error:
-            # The email is already sent. Never retry Gmail sending here.
-            self._set_status(
-                "Gmail confirmed that the draft email was sent, but the "
-                "local university status update failed. Do not resend this "
-                f"email. Database error: {type(error).__name__}: {error}",
-                "error",
-            )
-
-            self.activity_requested.emit(
-                "Draft Email Sent",
-                "Gmail confirmed a successful send, but the local database "
-                "could not record the university status update.",
-                {
-                    "gmail_draft_id": sent_draft_id,
-                    "gmail_message_id": sent_message_id,
-                    "recipient": recipient,
-                    "subject": subject,
-                    "database_error": str(error),
-                },
-            )
-
-    # ---------------------------------------------------------
     # WORKER FAILURE HANDLER
     # ---------------------------------------------------------
 
     def _on_operation_failed(self, operation, error_message):
         self._loading_preview_id = None
+
+        if operation == "delete_draft":
+            failed_id = str(self._pending_delete_id or "")
+            self._pending_delete_id = None
+
+            if self._bulk_delete_active:
+                if failed_id:
+                    self._bulk_delete_failed.append(failed_id)
+
+                self._set_status(
+                    "One draft could not be deleted. Continuing with "
+                    "the remaining drafts. "
+                    f"Gmail error: {error_message}",
+                    "error",
+                )
+                return
 
         self._set_status(
             f"Gmail operation failed: {error_message}",
@@ -1020,6 +1237,7 @@ class DraftEmailsPage(QWidget):
 
         elif operation == "send_draft":
             self._pending_send_context = None
+
             self._set_status(
                 "Gmail did not confirm the send. Check Gmail Sent before "
                 "attempting to send this draft email again. "
@@ -1027,25 +1245,20 @@ class DraftEmailsPage(QWidget):
                 "error",
             )
 
-        elif operation == "delete_draft":
-            self._pending_delete_id = None
-
     # ---------------------------------------------------------
     # DRAFT CARD
     # ---------------------------------------------------------
 
     def _create_draft_card(self, draft):
-        """Create one flat draft row with a subtle divider underneath."""
         card = QFrame()
         card.setObjectName("DraftCard")
         card.setMinimumHeight(88)
-        card.setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents,
-            True,
-        )
-        card.setStyleSheet(
-            f"QFrame#DraftCard {{ background-color: {self.PANEL_BACKGROUND}; border: none; }}"
-        )
+        card.setStyleSheet("""
+            QFrame#DraftCard {
+                background-color: #111F32;
+                border: none;
+            }
+        """)
 
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(0, 2, 0, 2)
@@ -1056,9 +1269,45 @@ class DraftEmailsPage(QWidget):
         content.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         content.setMouseTracking(True)
         content.installEventFilter(self)
-        content_layout = QVBoxLayout(content)
+
+        content_layout = QHBoxLayout(content)
         content_layout.setContentsMargins(8, 7, 8, 7)
-        content_layout.setSpacing(5)
+        content_layout.setSpacing(9)
+
+        checkbox = VisibleCheckBox()
+        checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        checkbox.setStyleSheet(self._checkbox_style())
+
+        draft_id = str(draft.get("id") or "")
+
+        checkbox.setChecked(
+            draft_id in self._selected_draft_ids
+        )
+
+        checkbox.toggled.connect(
+            lambda checked, current_id=draft_id:
+                self._on_draft_checkbox_changed(
+                    current_id,
+                    checked,
+                )
+        )
+
+        card.selection_checkbox = checkbox
+
+        content_layout.addWidget(
+            checkbox,
+            0,
+            Qt.AlignmentFlag.AlignVCenter,
+        )
+
+        details = QWidget()
+        details.setStyleSheet(
+            "background: transparent; border: none;"
+        )
+
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        details_layout.setSpacing(5)
 
         recipient = QLabel(
             str(draft.get("to") or "Unknown recipient")
@@ -1105,19 +1354,23 @@ class DraftEmailsPage(QWidget):
             }
         """)
 
-        content_layout.addWidget(recipient)
-        content_layout.addWidget(subject)
-        content_layout.addWidget(date)
+        details_layout.addWidget(recipient)
+        details_layout.addWidget(subject)
+        details_layout.addWidget(date)
+
+        content_layout.addWidget(details, 1)
         card_layout.addWidget(content)
 
-        # A fine, inset divider visually separates each email row. The
-        # rounded ends keep it consistent with the rounded row selection.
         divider_track = QWidget()
         divider_track.setObjectName("DraftRowDividerTrack")
         divider_track.setFixedHeight(7)
-        divider_track.setStyleSheet(
-            "QWidget#DraftRowDividerTrack { background: transparent; border: none; }"
-        )
+        divider_track.setStyleSheet("""
+            QWidget#DraftRowDividerTrack {
+                background: transparent;
+                border: none;
+            }
+        """)
+
         divider_layout = QHBoxLayout(divider_track)
         divider_layout.setContentsMargins(8, 3, 8, 3)
         divider_layout.setSpacing(0)
@@ -1125,44 +1378,52 @@ class DraftEmailsPage(QWidget):
         divider = QFrame()
         divider.setObjectName("DraftRowDivider")
         divider.setFixedHeight(1)
-        divider.setStyleSheet(
-            "QFrame#DraftRowDivider { background-color: #30445D; "
-            "border: none; border-radius: 1px; }"
-        )
+        divider.setStyleSheet("""
+            QFrame#DraftRowDivider {
+                background-color: #30445D;
+                border: none;
+                border-radius: 1px;
+            }
+        """)
+
         divider_layout.addWidget(divider)
         card_layout.addWidget(divider_track)
 
-        # Keep references so selection styling changes only the row surface,
-        # never the separator line.
         card.content_frame = content
         self._set_card_selected(card, False)
+
         return card
 
     def eventFilter(self, watched, event):
-        """Give a draft row a clear hover treatment without black item fills."""
         if watched.objectName() == "DraftCardContent":
             card = watched.parentWidget()
+
+            current_item = self.drafts_list.currentItem()
+            current_card = (
+                self.drafts_list.itemWidget(current_item)
+                if current_item else None
+            )
+
             if event.type() == QEvent.Type.Enter:
                 self._set_card_selected(
                     card,
-                    self.drafts_list.itemWidget(
-                        self.drafts_list.currentItem()
-                    ) is card if self.drafts_list.currentItem() else False,
+                    card is current_card,
                     hovered=True,
                 )
+
             elif event.type() == QEvent.Type.Leave:
                 self._set_card_selected(
                     card,
-                    self.drafts_list.itemWidget(
-                        self.drafts_list.currentItem()
-                    ) is card if self.drafts_list.currentItem() else False,
+                    card is current_card,
                     hovered=False,
                 )
+
         return super().eventFilter(watched, event)
 
     @staticmethod
     def _set_card_selected(card, selected, hovered=False):
         content = getattr(card, "content_frame", None)
+
         if content is None:
             return
 
@@ -1190,13 +1451,26 @@ class DraftEmailsPage(QWidget):
         for row in range(self.drafts_list.count()):
             item = self.drafts_list.item(row)
             card = self.drafts_list.itemWidget(item)
+
             if card is not None:
-                content = getattr(card, "content_frame", None)
-                hovered = bool(content and content.underMouse())
-                self._set_card_selected(card, row == current_row, hovered)
+                content = getattr(
+                    card,
+                    "content_frame",
+                    None,
+                )
+
+                hovered = bool(
+                    content and content.underMouse()
+                )
+
+                self._set_card_selected(
+                    card,
+                    row == current_row,
+                    hovered,
+                )
 
     # ---------------------------------------------------------
-    # POPULATE DRAFT LIST + DYNAMIC COUNT
+    # POPULATE DRAFT LIST
     # ---------------------------------------------------------
 
     def _populate_list(self):
@@ -1206,7 +1480,10 @@ class DraftEmailsPage(QWidget):
             else None
         )
 
-        search_text = self.search_input.text().strip().lower()
+        search_text = (
+            self.search_input.text().strip().lower()
+        )
+
         self.drafts_list.blockSignals(True)
         self.drafts_list.clear()
 
@@ -1215,7 +1492,9 @@ class DraftEmailsPage(QWidget):
 
         for draft in self.drafts:
             recipient = str(draft.get("to") or "")
-            subject = str(draft.get("subject") or "(No subject)")
+            subject = str(
+                draft.get("subject") or "(No subject)"
+            )
 
             searchable = " ".join(
                 str(value)
@@ -1233,6 +1512,7 @@ class DraftEmailsPage(QWidget):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, draft)
             item.setSizeHint(QSize(0, 91))
+
             self.drafts_list.addItem(item)
 
             card = self._create_draft_card(draft)
@@ -1276,17 +1556,18 @@ class DraftEmailsPage(QWidget):
                 "Try another recipient, subject, or university."
             )
 
-        # If a selected draft was filtered out, clear its old preview.
         if previous_id and restored_item is None:
             self._clear_preview()
         elif restored_draft is not None:
             self._show_preview(restored_draft)
 
+        self._update_select_all_checkbox()
+
     def _filter_drafts(self, _text):
         self._populate_list()
 
     # ---------------------------------------------------------
-    # SELECTION + PREVIEW
+    # PREVIEW SELECTION
     # ---------------------------------------------------------
 
     def _on_draft_selected(self, current, previous):
@@ -1299,12 +1580,15 @@ class DraftEmailsPage(QWidget):
             return
 
         draft = current.data(Qt.ItemDataRole.UserRole)
+
         if not isinstance(draft, dict):
             return
 
         draft_id = draft.get("id")
         self.current_draft = draft
+
         self.delete_button.setEnabled(not self.workers)
+
         self.send_button.setEnabled(
             not self.workers and bool(draft.get("body"))
         )
@@ -1318,10 +1602,12 @@ class DraftEmailsPage(QWidget):
             and not self.workers
         ):
             self._loading_preview_id = draft_id
+
             self._set_status(
                 "Loading complete draft email from Gmail...",
                 "loading",
             )
+
             self._run_worker(
                 "get_draft",
                 {"draft_id": draft_id},
@@ -1339,9 +1625,11 @@ class DraftEmailsPage(QWidget):
         self.recipient_label.setText(
             str(draft.get("to") or "—")
         )
+
         self.subject_label.setText(
             str(draft.get("subject") or "(No subject)")
         )
+
         self.date_label.setText(
             str(
                 draft.get("created_at")
@@ -1355,6 +1643,7 @@ class DraftEmailsPage(QWidget):
         self.preview_badge.setText("DRAFT EMAIL")
 
         self.delete_button.setEnabled(not self.workers)
+
         self.send_button.setEnabled(
             not self.workers and bool(draft.get("body"))
         )
@@ -1374,7 +1663,7 @@ class DraftEmailsPage(QWidget):
         self.send_button.setEnabled(False)
 
     # ---------------------------------------------------------
-    # SEND DRAFT EMAIL
+    # SEND DRAFT
     # ---------------------------------------------------------
 
     def _send_selected_draft(self):
@@ -1387,7 +1676,6 @@ class DraftEmailsPage(QWidget):
         if not draft_id:
             return
 
-        # Never send a draft based only on a truncated snippet.
         if not draft.get("body"):
             self._set_status(
                 "The complete draft email has not loaded. "
@@ -1397,10 +1685,12 @@ class DraftEmailsPage(QWidget):
 
             if not self._loading_preview_id:
                 self._loading_preview_id = draft_id
+
                 self._run_worker(
                     "get_draft",
                     {"draft_id": draft_id},
                 )
+
             return
 
         recipient = str(draft.get("to") or "").strip()
@@ -1418,8 +1708,8 @@ class DraftEmailsPage(QWidget):
         confirmation = AppConfirmationDialog(
             title="Send Draft Email",
             message=(
-                "You are about to send this draft email from your connected "
-                "Gmail account. This action cannot be undone."
+                "You are about to send this draft email from your "
+                "connected Gmail account. This action cannot be undone."
             ),
             confirm_text="Send Email",
             cancel_text="Cancel",
@@ -1449,7 +1739,38 @@ class DraftEmailsPage(QWidget):
             self._pending_send_context = None
 
     # ---------------------------------------------------------
-    # DELETE DRAFT EMAIL
+    # DELETE BUTTON BEHAVIOR
+    # ---------------------------------------------------------
+
+    def _delete_from_toolbar(self):
+        """
+        Delete checked drafts directly.
+
+        If no checkbox is checked, delete the currently highlighted
+        draft. There is no menu and no Delete All option.
+        """
+
+        if self.workers or self._bulk_delete_active:
+            return
+
+        checked_ids = [
+            str(draft.get("id"))
+            for draft in self.drafts
+            if (
+                draft.get("id")
+                and str(draft.get("id"))
+                in self._selected_draft_ids
+            )
+        ]
+
+        if checked_ids:
+            self._delete_selected_drafts()
+            return
+
+        self._delete_selected_draft()
+
+    # ---------------------------------------------------------
+    # DELETE ONE DRAFT
     # ---------------------------------------------------------
 
     def _delete_selected_draft(self):
@@ -1457,14 +1778,16 @@ class DraftEmailsPage(QWidget):
             return
 
         draft_id = self.current_draft.get("id")
+
         if not draft_id:
             return
 
         confirmation = AppConfirmationDialog(
             title="Delete Draft Email",
             message=(
-                "This permanently deletes the selected draft email from "
-                "your connected Gmail account. You cannot undo this action."
+                "This permanently deletes the selected draft email "
+                "from your connected Gmail account. You cannot undo "
+                "this action."
             ),
             confirm_text="Delete Permanently",
             cancel_text="Cancel",
@@ -1478,13 +1801,324 @@ class DraftEmailsPage(QWidget):
         if confirmation.exec() != QDialog.DialogCode.Accepted:
             return
 
-        self._pending_delete_id = draft_id
+        self._pending_delete_id = str(draft_id)
+
         self._run_worker(
             "delete_draft",
             {"draft_id": draft_id},
         )
 
+    # ---------------------------------------------------------
+    # DELETE CHECKED DRAFTS
+    # ---------------------------------------------------------
 
-# Backward compatibility: MainWindow or other modules may still import the
-# previous class name. New code should import DraftEmailsPage.
+    def _delete_selected_drafts(self):
+        if self.workers or self._bulk_delete_active:
+            return
+
+        selected_ids = [
+            str(draft.get("id"))
+            for draft in self.drafts
+            if (
+                draft.get("id")
+                and str(draft.get("id")) in self._selected_draft_ids
+            )
+        ]
+
+        if not selected_ids:
+            self._delete_selected_draft()
+            return
+
+        if len(selected_ids) == 1:
+            draft = next(
+                (
+                    item for item in self.drafts
+                    if str(item.get("id")) == selected_ids[0]
+                ),
+                {},
+            )
+
+            confirmation = AppConfirmationDialog(
+                title="Delete Draft Email",
+                message=(
+                    "This permanently deletes the selected draft "
+                    "email from Gmail. You cannot undo this action."
+                ),
+                confirm_text="Delete Permanently",
+                cancel_text="Cancel",
+                danger=True,
+                parent=self,
+                details=str(
+                    draft.get("subject") or "(No subject)"
+                ),
+            )
+
+            if confirmation.exec() != QDialog.DialogCode.Accepted:
+                return
+
+            self._begin_bulk_delete(selected_ids)
+            return
+
+        confirmation = AppConfirmationDialog(
+            title="Delete Checked Drafts",
+            message=(
+                f"You are about to permanently delete "
+                f"{len(selected_ids)} checked draft email(s) "
+                "from Gmail. This action cannot be undone."
+            ),
+            confirm_text="Delete Checked Drafts",
+            cancel_text="Cancel",
+            danger=True,
+            parent=self,
+            details=(
+                "Only the checked drafts will be deleted. "
+                "All unchecked drafts will remain untouched."
+            ),
+        )
+
+        if confirmation.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        self._begin_bulk_delete(selected_ids)
+
+    # ---------------------------------------------------------
+    # BULK DELETE PROCESSOR
+    # ---------------------------------------------------------
+
+    def _begin_bulk_delete(self, draft_ids):
+        unique_ids = list(dict.fromkeys(
+            str(draft_id)
+            for draft_id in draft_ids
+            if draft_id
+        ))
+
+        if not unique_ids:
+            return
+
+        self._pending_bulk_delete_ids = unique_ids
+        self._bulk_delete_total = len(unique_ids)
+        self._bulk_delete_success = 0
+        self._bulk_delete_failed = []
+        self._bulk_delete_active = True
+
+        self._set_status(
+            f"Starting deletion of {self._bulk_delete_total} drafts...",
+            "loading",
+        )
+
+        self._set_busy(True)
+        self._start_next_bulk_delete()
+
+    def _start_next_bulk_delete(self):
+        if self.workers or not self._bulk_delete_active:
+            return
+
+        if not self._pending_bulk_delete_ids:
+            self._finish_bulk_delete()
+            return
+
+        draft_id = self._pending_bulk_delete_ids.pop(0)
+        self._pending_delete_id = draft_id
+
+        completed = (
+            self._bulk_delete_success
+            + len(self._bulk_delete_failed)
+            + 1
+        )
+
+        self._set_status(
+            f"Deleting draft {completed} of "
+            f"{self._bulk_delete_total}...",
+            "loading",
+        )
+
+        started = self._run_worker(
+            "delete_draft",
+            {"draft_id": draft_id},
+        )
+
+        if not started:
+            self._pending_bulk_delete_ids.insert(0, draft_id)
+
+    def _finish_bulk_delete(self):
+        total = self._bulk_delete_total
+        succeeded = self._bulk_delete_success
+        failed = len(self._bulk_delete_failed)
+
+        self._bulk_delete_active = False
+        self._pending_bulk_delete_ids.clear()
+        self._pending_delete_id = None
+
+        self._populate_list()
+
+        if self.current_draft is None:
+            self._clear_preview()
+
+        if failed:
+            self._set_status(
+                f"Deletion finished: {succeeded} deleted, "
+                f"{failed} failed. Failed drafts remain in the list.",
+                "error",
+            )
+        else:
+            self._set_status(
+                f"Successfully deleted all {succeeded} checked "
+                "draft(s) from Gmail.",
+                "success",
+            )
+
+        self.activity_requested.emit(
+            "Checked Draft Deletion",
+            "A checked draft deletion operation finished.",
+            {
+                "requested": total,
+                "deleted": succeeded,
+                "failed": failed,
+                "failed_draft_ids": list(self._bulk_delete_failed),
+            },
+        )
+
+        self._bulk_delete_total = 0
+        self._bulk_delete_success = 0
+        self._bulk_delete_failed = []
+
+        self._set_busy(False)
+
+    # ---------------------------------------------------------
+    # HANDLE SUCCESSFUL SEND
+    # ---------------------------------------------------------
+
+    def _handle_successful_send(self, result):
+        if not isinstance(result, dict) or not result.get("success"):
+            self._pending_send_context = None
+
+            self._set_status(
+                "Gmail did not confirm the send. Check Gmail Sent before "
+                "attempting to send this draft email again.",
+                "error",
+            )
+            return
+
+        sent_draft_id = result.get("draft_id")
+        sent_message_id = result.get("message_id")
+
+        context = self._pending_send_context or {}
+        recipient = context.get("recipient", "")
+        subject = context.get("subject", "(No subject)")
+
+        self.drafts = [
+            draft for draft in self.drafts
+            if draft.get("id") != sent_draft_id
+        ]
+
+        self._selected_draft_ids.discard(
+            str(sent_draft_id or "")
+        )
+
+        self.current_draft = None
+        self._populate_list()
+        self._clear_preview()
+
+        self._pending_send_context = None
+        self._refresh_after_send = True
+
+        if not sent_message_id:
+            self._set_status(
+                "Gmail confirmed the send but returned no message ID. "
+                "The university status was not updated.",
+                "error",
+            )
+            return
+
+        try:
+            database_result = self._record_successful_send(
+                draft_id=sent_draft_id,
+                message_id=sent_message_id,
+                recipient=recipient,
+            )
+
+            if not isinstance(database_result, dict):
+                raise RuntimeError(
+                    "The database returned an invalid send-record result."
+                )
+
+            if database_result.get("success"):
+                university_name = database_result.get(
+                    "university_name"
+                )
+                status = database_result.get("status")
+                status_updated = database_result.get(
+                    "status_updated",
+                    False,
+                )
+
+                if university_name and status_updated:
+                    self._set_status(
+                        f"Draft email sent successfully to {university_name}. "
+                        f"University status updated to {status}.",
+                        "success",
+                    )
+                elif university_name:
+                    self._set_status(
+                        f"Draft email sent successfully to {university_name}. "
+                        f"Existing university status preserved: {status}.",
+                        "success",
+                    )
+                else:
+                    self._set_status(
+                        "Gmail confirmed that the draft email was sent "
+                        "and the send was recorded.",
+                        "success",
+                    )
+
+                return
+
+            reason = database_result.get(
+                "reason",
+                "No unique university association was found.",
+            )
+
+            self._set_status(
+                "Draft email sent successfully through Gmail, but the "
+                f"university status was not updated: {reason}",
+                "error",
+            )
+
+            self.activity_requested.emit(
+                "Draft Email Sent",
+                "Gmail confirmed that a draft email was sent, but no "
+                "unique university record could be updated.",
+                {
+                    "gmail_draft_id": sent_draft_id,
+                    "gmail_message_id": sent_message_id,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "database_result": database_result,
+                },
+            )
+
+        except Exception as error:
+            self._set_status(
+                "Gmail confirmed that the draft email was sent, but "
+                "the local university status update failed. Do not "
+                "resend this email. "
+                f"Database error: {type(error).__name__}: {error}",
+                "error",
+            )
+
+            self.activity_requested.emit(
+                "Draft Email Sent",
+                "Gmail confirmed a successful send, but the local "
+                "database could not record the university status update.",
+                {
+                    "gmail_draft_id": sent_draft_id,
+                    "gmail_message_id": sent_message_id,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "database_error": str(error),
+                },
+            )
+
+
+# Backward compatibility.
 GmailDraftsPage = DraftEmailsPage
