@@ -83,7 +83,7 @@ CATEGORY_OPTIONS = [
     "Universities",
     "Email Templates",
     "Bulk Email",
-    "Gmail Drafts",
+    "Drafts Emails",
     "Email",
     "Gmail Connection",
     "Application",
@@ -1073,9 +1073,9 @@ class ActivityHistoryPage(QWidget):
             "email templates": "Email Templates",
             "bulk email": "Bulk Email",
             "campaign": "Bulk Email",
-            "gmail draft": "Gmail Drafts",
-            "gmail drafts": "Gmail Drafts",
-            "draft": "Gmail Drafts",
+            "gmail draft": "Drafts Emails",
+            "Drafts Emails": "Drafts Emails",
+            "draft": "Drafts Emails",
             "email": "Email",
             "gmail": "Gmail Connection",
             "gmail connection": "Gmail Connection",
@@ -1100,7 +1100,7 @@ class ActivityHistoryPage(QWidget):
             return "Bulk Email"
 
         if "draft" in searchable:
-            return "Gmail Drafts"
+            return "Drafts Emails"
 
         if "gmail" in searchable or "sync" in searchable:
             return "Gmail Connection"

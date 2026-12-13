@@ -26,9 +26,9 @@ CATEGORY_MAP = {
     "template": "Email Templates",
     "bulk email": "Bulk Email",
     "campaign": "Bulk Email",
-    "gmail draft": "Gmail Drafts",
-    "gmail drafts": "Gmail Drafts",
-    "draft": "Gmail Drafts",
+    "gmail draft": "Drafts Emails",
+    "Drafts Emails": "Drafts Emails",
+    "draft": "Drafts Emails",
     "email": "Email",
     "gmail": "Gmail Connection",
     "gmail connection": "Gmail Connection",
@@ -70,7 +70,7 @@ class ActivityLogger:
         if "campaign" in normalized or "bulk email" in normalized:
             return "Bulk Email"
         if "gmail draft" in normalized or "draft" in normalized:
-            return "Gmail Drafts"
+            return "Drafts Emails"
         if "email sent" in normalized or "reply" in normalized:
             return "Email"
         if "gmail" in normalized:
@@ -541,7 +541,7 @@ class ActivityLogger:
             f"Gmail draft created: {subject}",
             metadata,
             university_id,
-            category="Gmail Drafts",
+            category="Drafts Emails",
             entity_name=university_name,
             related_entity="Gmail Draft",
             related_record_id=gmail_draft_id or local_draft_id,
@@ -552,7 +552,7 @@ class ActivityLogger:
             "Gmail Draft Opened",
             f"Gmail draft opened: {subject}",
             {"gmail_draft_id": gmail_draft_id, "subject": subject},
-            category="Gmail Drafts",
+            category="Drafts Emails",
             related_entity="Gmail Draft",
             related_record_id=gmail_draft_id,
         )
@@ -575,7 +575,7 @@ class ActivityLogger:
                 "subject": subject,
             },
             university_id,
-            category="Gmail Drafts",
+            category="Drafts Emails",
             entity_name=university_name,
             related_entity="Gmail Draft",
             related_record_id=gmail_draft_id or local_draft_id,

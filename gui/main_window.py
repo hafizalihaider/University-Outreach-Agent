@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QIcon
 
 from gui.dashboard import Dashboard, DashboardHeader
-from gui.draft_emials import GmailDraftsPage
+from gui.draft_emails import GmailDraftsPage
 from gui.sent_emails import SentEmailsPage
 from gui.incoming_emails import IncomingEmailsPage
 from gui.universities import UniversitiesPage
@@ -40,7 +40,7 @@ class MainWindow(QMainWindow):
             "UNIVERSITY OUTREACH COMMAND CENTER",
         ),
         1: (
-            "Gmail Drafts",
+            "Drafts Emails",
             "Review, search, and manage drafts stored in Gmail.",
             "GMAIL DRAFT MANAGEMENT",
         ),
@@ -87,7 +87,7 @@ class MainWindow(QMainWindow):
 
     NAVIGATION_ITEMS = [
         ("dashboard", "Dashboard", 0, None),
-        ("mail", "Gmail Drafts", 1, "drafts"),
+        ("mail", "Drafts Emails", 1, "drafts"),
         ("send", "Sent Emails", 2, "sent"),
         ("mail", "Incoming Emails", 3, "incoming"),
         ("university", "Universities", 4, None),

@@ -431,7 +431,7 @@ class GmailClient:
         return self._gmail_service
 
     def _fetch_profile_email(self) -> str:
-        print("[GMAIL] Testing Gmail drafts API access.")
+        print("[GMAIL] Testing Drafts Emails API access.")
 
         try:
             self._get_service().users().drafts().list(
@@ -702,7 +702,7 @@ class GmailClient:
 
         except Exception as error:
             raise GmailConnectionError(
-                f"Could not retrieve Gmail drafts: "
+                f"Could not retrieve Drafts Emails: "
                 f"{type(error).__name__}: {error}"
             ) from error
 
@@ -738,7 +738,7 @@ class GmailClient:
 
         except Exception as error:
             raise GmailConnectionError(
-                f"Could not count Gmail drafts: "
+                f"Could not count Drafts Emails: "
                 f"{type(error).__name__}: {error}"
             ) from error
 
