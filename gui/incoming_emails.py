@@ -1,4 +1,3 @@
-
 """
 Incoming Emails page for University Outreach Agent.
 
@@ -55,7 +54,7 @@ from services.university_message_store import UniversityMessageStore
 
 
 class VisibleCheckBox(QCheckBox):
-    """Checkbox with an explicitly painted white selection tick."""
+    """Checkbox with a manually painted white tick."""
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -76,26 +75,30 @@ class VisibleCheckBox(QCheckBox):
             return
 
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing,
+            True,
+        )
 
-        pen = QPen(QColor("#FFFFFF"), 2.0)
+        pen = QPen(QColor("#FFFFFF"), 2.1)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
 
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        x = indicator_rect.x()
-        y = indicator_rect.y()
-        w = indicator_rect.width()
-        h = indicator_rect.height()
+        left = indicator_rect.left()
+        top = indicator_rect.top()
 
-        path = QPainterPath()
-        path.moveTo(x + w * 0.23, y + h * 0.52)
-        path.lineTo(x + w * 0.43, y + h * 0.70)
-        path.lineTo(x + w * 0.78, y + h * 0.31)
+        painter.drawLine(
+            QPointF(left + 3.5, top + 7.5),
+            QPointF(left + 6.5, top + 10.5),
+        )
+        painter.drawLine(
+            QPointF(left + 6.5, top + 10.5),
+            QPointF(left + 12.0, top + 4.5),
+        )
 
-        painter.drawPath(path)
         painter.end()
 
 
@@ -197,6 +200,17 @@ class IncomingEmailsPage(QWidget):
         return QIcon(pixmap)
 
     @classmethod
+    def _search_icon(cls):
+        def draw(painter):
+            painter.drawEllipse(QRectF(4.0, 4.0, 11.5, 11.5))
+            painter.drawLine(
+                QPointF(14.7, 14.7),
+                QPointF(20.0, 20.0),
+            )
+
+        return cls._icon_from_painter(draw, "#8FA8C4")
+
+    @classmethod
     def _refresh_icon(cls):
         def draw(painter):
             path = QPainterPath()
@@ -220,6 +234,26 @@ class IncomingEmailsPage(QWidget):
                 QPointF(3.7, 15.0),
                 QPointF(9.2, 16.5),
             ]))
+
+        return cls._icon_from_painter(draw, "#FFFFFF")
+
+    @classmethod
+    def _delete_icon(cls):
+        def draw(painter):
+            painter.drawLine(QPointF(5, 7), QPointF(19, 7))
+            painter.drawLine(QPointF(9, 7), QPointF(9, 5))
+            painter.drawLine(QPointF(9, 5), QPointF(15, 5))
+            painter.drawLine(QPointF(15, 5), QPointF(15, 7))
+
+            path = QPainterPath()
+            path.moveTo(7, 8)
+            path.lineTo(8, 20)
+            path.lineTo(16, 20)
+            path.lineTo(17, 8)
+            painter.drawPath(path)
+
+            painter.drawLine(QPointF(10, 10), QPointF(10, 17))
+            painter.drawLine(QPointF(14, 10), QPointF(14, 17))
 
         return cls._icon_from_painter(draw, "#FFFFFF")
 
@@ -296,27 +330,25 @@ class IncomingEmailsPage(QWidget):
         return button
 
     @staticmethod
-    def _make_checkbox(text=""):
-        checkbox = VisibleCheckBox(text)
-        checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
-        checkbox.setStyleSheet("""
+    def _checkbox_style():
+        return """
             QCheckBox {
-                color: #C8D7E8;
-                spacing: 7px;
-                font-size: 10px;
-                font-weight: 650;
+                color: #B9CCE0;
+                font-size: 11px;
+                font-weight: 700;
+                spacing: 6px;
                 background: transparent;
                 border: none;
             }
             QCheckBox::indicator {
-                width: 15px;
-                height: 15px;
+                width: 16px;
+                height: 16px;
+                border: 1px solid #526B84;
                 border-radius: 4px;
-                border: 1px solid #536B84;
                 background-color: #14243A;
             }
             QCheckBox::indicator:hover {
-                border: 1px solid #70D1FF;
+                border-color: #70D1FF;
             }
             QCheckBox::indicator:checked {
                 background-color: #1769A5;
@@ -325,7 +357,13 @@ class IncomingEmailsPage(QWidget):
             QCheckBox:disabled {
                 color: #71849A;
             }
-        """)
+        """
+
+    @staticmethod
+    def _make_checkbox(text=""):
+        checkbox = VisibleCheckBox(text)
+        checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        checkbox.setStyleSheet(IncomingEmailsPage._checkbox_style())
         return checkbox
 
     # ---------------------------------------------------------
@@ -363,6 +401,10 @@ class IncomingEmailsPage(QWidget):
         )
         self.search_input.setFixedHeight(50)
         self.search_input.setClearButtonEnabled(True)
+        self.search_input.addAction(
+            self._search_icon(),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
         self.search_input.setStyleSheet("""
             QLineEdit#IncomingSearch {
                 background-color: #14243A;
@@ -389,7 +431,7 @@ class IncomingEmailsPage(QWidget):
         self.refresh_button.setObjectName("IncomingRefreshButton")
         self.refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_button.setFixedHeight(50)
-        self.refresh_button.setMinimumWidth(138)
+        self.refresh_button.setMinimumWidth(125)
         self.refresh_button.setMaximumHeight(50)
         self.refresh_button.setIcon(self._refresh_icon())
         self.refresh_button.setIconSize(QSize(16, 16))
@@ -417,16 +459,45 @@ class IncomingEmailsPage(QWidget):
         """)
         self.refresh_button.clicked.connect(self.refresh)
 
-        self.toolbar_delete_button = self._make_button(
-            "Delete",
-            "danger",
+        self.toolbar_delete_button = QPushButton("Delete")
+        self.toolbar_delete_button.setObjectName(
+            "IncomingToolbarDeleteButton"
+        )
+        self.toolbar_delete_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
         )
         self.toolbar_delete_button.setFixedHeight(50)
         self.toolbar_delete_button.setMinimumWidth(105)
-        self.toolbar_delete_button.clicked.connect(
-            self.delete_selected_messages
-        )
+        self.toolbar_delete_button.setIcon(self._delete_icon())
+        self.toolbar_delete_button.setIconSize(QSize(17, 17))
+        self.toolbar_delete_button.setStyleSheet("""
+            QPushButton#IncomingToolbarDeleteButton {
+                background-color: #552B38;
+                color: #FFDCE2;
+                border: 1px solid #854052;
+                border-radius: 12px;
+                padding: 0px 15px;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QPushButton#IncomingToolbarDeleteButton:hover {
+                background-color: #713548;
+                border-color: #B4566C;
+                color: #FFFFFF;
+            }
+            QPushButton#IncomingToolbarDeleteButton:pressed {
+                background-color: #45222D;
+            }
+            QPushButton#IncomingToolbarDeleteButton:disabled {
+                background-color: #26313F;
+                color: #71849A;
+                border-color: #293B50;
+            }
+        """)
         self.toolbar_delete_button.setEnabled(False)
+        self.toolbar_delete_button.clicked.connect(
+            self.delete_from_toolbar
+        )
 
         toolbar.addWidget(self.search_input, 1)
         toolbar.addWidget(self.refresh_button)
@@ -507,7 +578,7 @@ class IncomingEmailsPage(QWidget):
         list_header.addWidget(self.visible_count_label)
         list_layout.addLayout(list_header)
 
-        # SELECTION AND DELETE CONTROLS
+        # SELECTION CONTROLS
 
         selection_row = QHBoxLayout()
         selection_row.setSpacing(8)
@@ -518,26 +589,19 @@ class IncomingEmailsPage(QWidget):
             self._on_select_all_toggled
         )
 
-        self.delete_selected_button = self._make_button(
-            "Delete Selected",
-            "danger",
-        )
-        self.delete_selected_button.clicked.connect(
-            self.delete_selected_messages
-        )
-
-        self.delete_all_button = self._make_button(
-            "Delete All",
-            "danger",
-        )
-        self.delete_all_button.clicked.connect(
-            self.delete_all_messages
-        )
+        self.selection_count_label = QLabel("0 selected")
+        self.selection_count_label.setStyleSheet("""
+            QLabel {
+                color: #8299B3;
+                font-size: 10px;
+                background: transparent;
+                border: none;
+            }
+        """)
 
         selection_row.addWidget(self.select_all_checkbox)
+        selection_row.addWidget(self.selection_count_label)
         selection_row.addStretch(1)
-        selection_row.addWidget(self.delete_selected_button)
-        selection_row.addWidget(self.delete_all_button)
 
         list_layout.addLayout(selection_row)
 
@@ -815,15 +879,7 @@ class IncomingEmailsPage(QWidget):
 
         self.select_all_checkbox.setEnabled(not busy)
 
-        self.delete_selected_button.setEnabled(
-            not busy and bool(self.selected_message_ids)
-        )
-        self.delete_all_button.setEnabled(
-            not busy and bool(self.messages)
-        )
-        self.toolbar_delete_button.setEnabled(
-            not busy and bool(self.selected_message_ids)
-        )
+        self._update_delete_controls()
 
         selected = self.current_message is not None
 
@@ -1017,6 +1073,7 @@ class IncomingEmailsPage(QWidget):
         checkbox = self._make_checkbox()
         checkbox.setChecked(message_id in self.selected_message_ids)
         checkbox.setToolTip("Select this email")
+        card.selection_checkbox = checkbox
 
         checkbox.toggled.connect(
             lambda checked, mid=message_id:
@@ -1218,6 +1275,7 @@ class IncomingEmailsPage(QWidget):
         if current is None:
             self.current_message = None
             self._clear_preview()
+            self._update_delete_controls()
             return
 
         message = current.data(Qt.ItemDataRole.UserRole)
@@ -1227,6 +1285,7 @@ class IncomingEmailsPage(QWidget):
 
         self.current_message = message
         self._show_preview(message)
+        self._update_delete_controls()
 
     # ---------------------------------------------------------
     # CHECKBOX SELECTION
@@ -1256,7 +1315,7 @@ class IncomingEmailsPage(QWidget):
         else:
             self.selected_message_ids.discard(message_id)
 
-        self._update_select_all_state()
+        self._refresh_checkbox_widgets()
         self._update_delete_controls()
 
     def _on_select_all_toggled(self, checked):
@@ -1267,39 +1326,33 @@ class IncomingEmailsPage(QWidget):
         else:
             self.selected_message_ids.difference_update(visible_ids)
 
-        # Update individual card checkboxes without recursively
-        # triggering selection callbacks.
+        self._refresh_checkbox_widgets()
+        self._update_delete_controls()
+
+    def _refresh_checkbox_widgets(self):
         for row in range(self.messages_list.count()):
             item = self.messages_list.item(row)
             message = item.data(Qt.ItemDataRole.UserRole)
-
-            if not isinstance(message, dict):
-                continue
-
-            message_id = self._message_id(message)
             card = self.messages_list.itemWidget(item)
 
-            if card is None:
+            if not isinstance(message, dict) or card is None:
                 continue
 
-            checkbox = card.findChild(QCheckBox)
+            checkbox = getattr(card, "selection_checkbox", None)
 
-            if checkbox is not None:
-                checkbox.blockSignals(True)
-                checkbox.setChecked(
-                    message_id in self.selected_message_ids
-                )
-                checkbox.blockSignals(False)
+            if checkbox is None:
+                continue
 
-        self._update_select_all_state()
-        self._update_delete_controls()
+            checkbox.blockSignals(True)
+            checkbox.setChecked(
+                self._message_id(message) in self.selected_message_ids
+            )
+            checkbox.blockSignals(False)
 
     def _update_select_all_state(self):
         visible_ids = self._visible_message_ids()
 
-        self.select_all_checkbox.blockSignals(True)
-
-        self.select_all_checkbox.setChecked(
+        all_checked = (
             bool(visible_ids)
             and all(
                 message_id in self.selected_message_ids
@@ -1307,20 +1360,29 @@ class IncomingEmailsPage(QWidget):
             )
         )
 
+        self.select_all_checkbox.blockSignals(True)
+        self.select_all_checkbox.setChecked(all_checked)
         self.select_all_checkbox.blockSignals(False)
 
     def _update_delete_controls(self):
-        busy = bool(self.workers)
-        has_selection = bool(self.selected_message_ids)
+        self._update_select_all_state()
 
-        self.delete_selected_button.setEnabled(
-            not busy and has_selection
+        self.selection_count_label.setText(
+            f"{len(self.selected_message_ids)} selected"
         )
+
+        enabled = not self.workers
+
+        self.select_all_checkbox.setEnabled(
+            bool(self._visible_message_ids()) and enabled
+        )
+
         self.toolbar_delete_button.setEnabled(
-            not busy and has_selection
-        )
-        self.delete_all_button.setEnabled(
-            not busy and bool(self.messages)
+            enabled
+            and (
+                bool(self.selected_message_ids)
+                or self.current_message is not None
+            )
         )
 
     # ---------------------------------------------------------
@@ -1446,16 +1508,29 @@ class IncomingEmailsPage(QWidget):
             == QDialog.DialogCode.Accepted
         )
 
-    def delete_current_message(self):
+    def delete_from_toolbar(self):
         if self.workers:
             return
 
-        message = self.current_message
+        selected_ids = [
+            self._message_id(message)
+            for message in self.messages
+            if (
+                self._message_id(message)
+                and self._message_id(message) in self.selected_message_ids
+            )
+        ]
 
-        if not message:
+        if selected_ids:
+            self.delete_selected_messages(selected_ids)
+        else:
+            self.delete_current_message()
+
+    def delete_current_message(self):
+        if self.workers or not self.current_message:
             return
 
-        message_id = self._message_id(message)
+        message_id = self._message_id(self.current_message)
 
         if not message_id:
             self._set_status(
@@ -1464,13 +1539,18 @@ class IncomingEmailsPage(QWidget):
             )
             return
 
-        subject = self._clean(message.get("subject")) or "(No subject)"
+        subject = (
+            self._clean(self.current_message.get("subject"))
+            or "(No subject)"
+        )
 
         if not self._confirm_trash(
             [message_id],
             "Move Email to Trash",
-            f"Are you sure you want to move this email to Gmail Trash?\n\n"
-            f"{subject}",
+            (
+                "Are you sure you want to move this email to Gmail Trash?"
+                f"\n\n{subject}"
+            ),
         ):
             return
 
@@ -1479,15 +1559,19 @@ class IncomingEmailsPage(QWidget):
             {"message_id": message_id},
         )
 
-    def delete_selected_messages(self):
+    def delete_selected_messages(self, message_ids=None):
         if self.workers:
             return
 
-        message_ids = [
-            message_id
-            for message_id in self.selected_message_ids
-            if message_id
-        ]
+        if message_ids is None:
+            message_ids = [
+                self._message_id(message)
+                for message in self.messages
+                if (
+                    self._message_id(message)
+                    and self._message_id(message) in self.selected_message_ids
+                )
+            ]
 
         if not message_ids:
             self._set_status(
@@ -1499,8 +1583,10 @@ class IncomingEmailsPage(QWidget):
         if not self._confirm_trash(
             message_ids,
             "Move Selected Emails to Trash",
-            f"Are you sure you want to move "
-            f"{len(message_ids)} selected emails to Gmail Trash?",
+            (
+                "Are you sure you want to move "
+                f"{len(message_ids)} selected emails to Gmail Trash?"
+            ),
         ):
             return
 
@@ -1513,8 +1599,6 @@ class IncomingEmailsPage(QWidget):
         if self.workers:
             return
 
-        # Delete All applies to every loaded incoming email,
-        # not just the currently visible search results.
         message_ids = [
             self._message_id(message)
             for message in self.messages
@@ -1531,8 +1615,10 @@ class IncomingEmailsPage(QWidget):
         if not self._confirm_trash(
             message_ids,
             "Move All Incoming Emails to Trash",
-            f"Are you sure you want to move all "
-            f"{len(message_ids)} incoming emails to Gmail Trash?",
+            (
+                "Are you sure you want to move all "
+                f"{len(message_ids)} incoming emails to Gmail Trash?"
+            ),
         ):
             return
 

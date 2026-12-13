@@ -27,14 +27,15 @@ KEYRING_SERVICE = "UniversityOutreachAgent.Gmail"
 KEYRING_USERNAME = "oauth_credentials"
 
 
-# gmail.compose preserves the existing draft workflow.
-# gmail.modify permits reading and modifying mailbox messages,
+# Use Google's canonical scope URL instead of the "email" alias.
+# gmail.compose supports the draft workflow.
+# gmail.modify supports reading and modifying mailbox messages,
 # including moving messages to Gmail Trash.
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.modify",
     "openid",
-    "email",
+    "https://www.googleapis.com/auth/userinfo.email",
 ]
 
 
@@ -155,8 +156,10 @@ class GmailClient:
         """
         Launch Google's installed-app OAuth flow and verify Gmail access.
 
-        Returns the authenticated Gmail address only after the Gmail API
-        successfully returns the account profile.
+        Credentials are stored only after Gmail API access and account
+        identity have both been successfully verified.
+
+        Returns the authenticated Gmail address.
         """
         if not self.credentials_path.is_file():
             raise GmailConnectionError(
@@ -190,25 +193,41 @@ class GmailClient:
                 prompt="consent",
             )
 
-            self._store_credentials(credentials)
-
+            # Temporarily assign credentials so the verification methods
+            # can use this newly authorized session.
             self._credentials = credentials
             self._gmail_service = None
+            self._connected_email = None
 
+            # Verify Gmail API access and retrieve the account identity.
             email = self._fetch_profile_email()
+
+            # Store only after successful verification.
+            self._store_credentials(credentials)
+
             self._connected_email = email
 
             return email
 
         except GmailConnectionError:
+            self._clear_local_session()
             raise
 
-        except (OSError, ValueError, GoogleAuthError, HttpError) as error:
+        except (
+            OSError,
+            ValueError,
+            GoogleAuthError,
+            HttpError,
+        ) as error:
+            self._clear_local_session()
+
             raise GmailConnectionError(
                 self._format_google_error(error)
             ) from error
 
         except Exception as error:
+            self._clear_local_session()
+
             raise GmailConnectionError(
                 f"Gmail authorization failed: {error}"
             ) from error
@@ -240,6 +259,11 @@ class GmailClient:
                 raise GmailConnectionError(
                     "Gmail authorization has expired or been revoked. "
                     "Connect the account again."
+                ) from error
+
+            except Exception as error:
+                raise GmailConnectionError(
+                    f"Could not refresh Gmail authorization: {error}"
                 ) from error
 
         if not credentials.valid:
@@ -274,7 +298,7 @@ class GmailClient:
 
     def _fetch_profile_email(self) -> str:
         try:
-            # Verify that the Gmail API authorization is valid.
+            # Verify that Gmail API authorization is valid.
             self._get_service().users().drafts().list(
                 userId="me",
                 maxResults=1,
@@ -313,10 +337,10 @@ class GmailClient:
 
     def get_connection_status(self) -> dict[str, Any]:
         """
-        Verify the saved credentials against Gmail.
+        Verify saved credentials against Gmail.
 
         A token merely existing in the credential vault is not considered
-        a healthy connection; the Gmail profile request must succeed.
+        a healthy connection; the Gmail API request must succeed.
         """
         try:
             credentials = self._read_stored_credentials()
@@ -374,7 +398,7 @@ class GmailClient:
         """
         Move one Gmail message to the account's Trash.
 
-        This uses Gmail's messages.trash endpoint.
+        Uses Gmail's messages.trash endpoint.
         It does NOT permanently delete the message.
         """
         message_id = str(gmail_message_id or "").strip()
@@ -413,8 +437,7 @@ class GmailClient:
         """
         Move multiple messages to Gmail Trash sequentially.
 
-        Each message is handled independently. A failure for one message
-        does not stop the remaining messages from being processed.
+        A failure for one message does not stop the remaining messages.
 
         Returns:
             {
@@ -428,12 +451,14 @@ class GmailClient:
             }
         """
         if not isinstance(gmail_message_ids, (list, tuple, set)):
-            raise TypeError("gmail_message_ids must be a list or tuple.")
+            raise TypeError(
+                "gmail_message_ids must be a list, tuple, or set."
+            )
 
         succeeded = []
         failed = []
 
-        # Remove duplicates while preserving the input order.
+        # Remove duplicates while preserving input order.
         unique_ids = list(dict.fromkeys(
             str(message_id or "").strip()
             for message_id in gmail_message_ids
@@ -457,7 +482,7 @@ class GmailClient:
         }
 
     def disconnect(self) -> None:
-        """Remove the saved OAuth grant from the OS credential vault."""
+        """Remove saved OAuth credentials from the OS credential vault."""
         self._delete_stored_credentials()
         self._clear_local_session()
 
