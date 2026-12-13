@@ -310,6 +310,7 @@ class Database:
 
         # Run this after the normal initialization transaction has closed.
         self._migrate_university_status_constraint()
+        self._synchronize_draft_university_statuses()
 
     @staticmethod
     def _ensure_column(connection, table, column, definition):
@@ -538,6 +539,52 @@ class Database:
             raise
         finally:
             connection.close()
+
+    def _synchronize_draft_university_statuses(self):
+        """
+        Reconcile existing generated drafts with university statuses.
+
+        Only changes Not Contacted to Draft Created.
+        Never overwrites a university's later status.
+        """
+        timestamp = local_timestamp()
+
+        with self.connect() as connection:
+            universities = connection.execute("""
+                SELECT u.id, u.university_name
+                FROM universities AS u
+                WHERE u.archived_at IS NULL
+                AND u.current_status = 'Not Contacted'
+                AND EXISTS (
+                    SELECT 1
+                    FROM generated_email_drafts AS d
+                    WHERE d.university_id = u.id
+                )
+            """).fetchall()
+
+            for university in universities:
+                result = connection.execute("""
+                    UPDATE universities
+                    SET current_status = 'Draft Created',
+                        updated_at = ?
+                    WHERE id = ?
+                    AND archived_at IS NULL
+                    AND current_status = 'Not Contacted'
+                """, (timestamp, university["id"]))
+
+                if result.rowcount:
+                    self._record_event(
+                        connection,
+                        university["id"],
+                        "Status Changed",
+                        "Not Contacted",
+                        "Draft Created",
+                        (
+                            f"{university['university_name']}: "
+                            "Not Contacted -> Draft Created. "
+                            "Existing generated email draft detected."
+                        )
+                    )
 
     # ---------------------------------------------------------
     # UNIVERSITY MANAGEMENT
@@ -1857,6 +1904,7 @@ class Database:
 
         return created[0]
 
+
     def create_generated_email_drafts(
         self,
         campaign_id,
@@ -1891,7 +1939,7 @@ class Database:
 
             for draft in validated_drafts:
                 university = connection.execute("""
-                    SELECT university_name
+                    SELECT university_name, current_status
                     FROM universities
                     WHERE id = ? AND archived_at IS NULL
                 """, (draft["university_id"],)).fetchone()
@@ -1948,14 +1996,43 @@ class Database:
                     timestamp
                 ))
 
+                university_name = university["university_name"]
+                previous_status = university["current_status"]
+
+                # Move the university into Draft Created only when
+                # it has not already progressed beyond Not Contacted.
+                if previous_status == "Not Contacted":
+                    connection.execute("""
+                        UPDATE universities
+                        SET current_status = 'Draft Created',
+                            updated_at = ?
+                        WHERE id = ?
+                        AND archived_at IS NULL
+                        AND current_status = 'Not Contacted'
+                    """, (
+                        timestamp,
+                        draft["university_id"]
+                    ))
+
+                    self._record_event(
+                        connection,
+                        draft["university_id"],
+                        "Status Changed",
+                        "Not Contacted",
+                        "Draft Created",
+                        (
+                            f"{university_name}: Not Contacted -> "
+                            "Draft Created. An email draft was generated."
+                        )
+                    )
+
                 self._record_event(
                     connection,
                     draft["university_id"],
                     "Email Draft Generated",
                     description=(
-                        f"Generated an email draft for "
-                        f"{university['university_name']} "
-                        f"in campaign {campaign_id}. "
+                        f"Generated email draft {draft_id} for "
+                        f"{university_name} in campaign {campaign_id}. "
                         "Saved locally; not synchronized with Gmail."
                     )
                 )
@@ -1967,6 +2044,7 @@ class Database:
             """, (timestamp, campaign_id))
 
         return created_ids
+
 
     def get_generated_email_drafts(
         self,

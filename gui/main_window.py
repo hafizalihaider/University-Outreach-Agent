@@ -100,8 +100,6 @@ class MainWindow(QMainWindow):
     NAV_BUTTON_HEIGHT = 49
     NAV_ICON_SIZE = QSize(22, 22)
 
-    # Synchronize immediately on Dashboard entry, then every ten minutes
-    # while Dashboard remains the active page.
     GMAIL_SYNC_INTERVAL_MS = 10 * 60 * 1000
 
     def __init__(self, database):
@@ -252,6 +250,11 @@ class MainWindow(QMainWindow):
 
         self.gmail_drafts_page.activity_requested.connect(
             self._record_page_activity
+        )
+
+        # Bulk Email completion signal.
+        self.bulk_email_page.drafts_created.connect(
+            self._on_bulk_drafts_created
         )
 
     # ---------------------------------------------------------
@@ -578,9 +581,6 @@ class MainWindow(QMainWindow):
 
         self._refresh_page(page_index)
 
-        # Dashboard-only scheduling:
-        # - entering Dashboard starts the timer and triggers an immediate sync
-        # - leaving Dashboard stops the timer
         self._update_dashboard_sync_schedule()
 
         if page_index == 1:
@@ -745,8 +745,6 @@ class MainWindow(QMainWindow):
         if not self.gmail_sync_timer.isActive():
             self.gmail_sync_timer.start()
 
-        # This is intentionally called on Dashboard entry and after Gmail
-        # connection. The worker guard prevents overlapping operations.
         self._start_university_message_sync("dashboard opened")
 
     def _start_university_message_sync(
@@ -756,7 +754,6 @@ class MainWindow(QMainWindow):
         if not self.gmail_connection_page.connected:
             return
 
-        # Do not synchronize while any other page is active.
         if self.pages.currentIndex() != 0:
             return
 
@@ -764,8 +761,6 @@ class MainWindow(QMainWindow):
             self.gmail_sync_worker is not None
             and self.gmail_sync_worker.isRunning()
         ):
-            # Coalesce all requests into one pending refresh. A timer tick
-            # must not create an unbounded queue.
             if trigger != "scheduled":
                 self.gmail_sync_refresh_pending = True
                 self.gmail_sync_pending_reason = trigger
@@ -857,15 +852,12 @@ class MainWindow(QMainWindow):
         if not self.gmail_connection_page.connected:
             return
 
-        # The worker returns a structured result so Gmail retrieval and
-        # classification statistics remain distinguishable.
         if isinstance(result, dict):
             messages = result.get("messages", [])
             classification_summary = result.get(
                 "classification", {}
             )
         elif isinstance(result, list):
-            # Backward compatibility with the previous worker response.
             messages = result
             classification_summary = {}
         else:
@@ -966,8 +958,11 @@ class MainWindow(QMainWindow):
         self._refresh_correspondence_counts()
         self._refresh_correspondence_pages()
 
-        # Refresh dashboard statistics after status transitions.
         self.dashboard.refresh()
+
+        # A synchronization can also update university correspondence.
+        if hasattr(self.universities_page, "refresh"):
+            self.universities_page.refresh()
 
         print("\n========== UNIVERSITY GMAIL SYNC ==========")
         print(summary)
@@ -1147,21 +1142,137 @@ class MainWindow(QMainWindow):
             )
 
     # ---------------------------------------------------------
+    # BULK EMAIL DRAFT GENERATION
+    # ---------------------------------------------------------
+
+    def _on_bulk_drafts_created(self, count):
+        """
+        Refresh application pages after Bulk Email generation.
+
+        This signal is expected to be emitted after local draft creation
+        and the BulkEmail workflow's pending Gmail operations finish.
+        """
+
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            print(
+                "Bulk draft generation returned an invalid count."
+            )
+            return
+
+        if count <= 0:
+            return
+
+        print(
+            f"\n========== BULK EMAIL COMPLETED ==========\n"
+            f"Drafts created: {count}\n"
+        )
+
+        # 1. Refresh Dashboard KPIs and recent activity.
+        self._safe_refresh_page(
+            self.dashboard,
+            "Dashboard",
+        )
+
+        # 2. Refresh the University Directory.
+        self._safe_refresh_page(
+            self.universities_page,
+            "Universities",
+        )
+
+        # 3. Refresh Gmail Drafts.
+        self._safe_refresh_page(
+            self.gmail_drafts_page,
+            "Gmail Drafts",
+        )
+
+        # 4. Refresh Activity History.
+        self._safe_refresh_page(
+            self.activity_history_page,
+            "Activity History",
+        )
+
+        # 5. Refresh university-dependent template information.
+        try:
+            self.email_template_page._load_universities()
+            self.email_template_page.update_preview()
+        except Exception as error:
+            print(
+                f"Email Template refresh failed: {error}"
+            )
+
+        # 6. Refresh university selection in Bulk Email.
+        try:
+            self.bulk_email_page.load_universities()
+        except Exception as error:
+            print(
+                f"Bulk Email university refresh failed: {error}"
+            )
+
+        # 7. Update the actual Gmail draft count.
+        # Never assume every locally created draft reached Gmail.
+        if self.gmail_connection_page.connected:
+            self._refresh_gmail_draft_count()
+        else:
+            self._set_gmail_draft_count("—")
+
+        # 8. Refresh correspondence totals without changing their values.
+        self._refresh_correspondence_counts()
+
+        print(
+            "Application refresh completed after bulk generation."
+        )
+        print("==========================================\n")
+
+    def _safe_refresh_page(self, page, page_name):
+        """
+        Refresh a page without allowing one page failure to interrupt
+        the remaining application refresh operations.
+        """
+
+        if page is None:
+            return
+
+        refresh_method = getattr(page, "refresh", None)
+
+        if not callable(refresh_method):
+            return
+
+        try:
+            refresh_method()
+        except Exception as error:
+            print(
+                f"{page_name} refresh failed: {error}"
+            )
+
+    # ---------------------------------------------------------
     # UNIVERSITY DATA UPDATES
     # ---------------------------------------------------------
 
     def _on_university_data_changed(self):
-        self.dashboard.refresh()
+        self._safe_refresh_page(
+            self.dashboard,
+            "Dashboard",
+        )
 
         if self.email_template_page:
-            self.email_template_page._load_universities()
-            self.email_template_page.update_preview()
+            try:
+                self.email_template_page._load_universities()
+                self.email_template_page.update_preview()
+            except Exception as error:
+                print(
+                    f"Email Template refresh failed: {error}"
+                )
 
         if self.bulk_email_page:
-            self.bulk_email_page.load_universities()
+            try:
+                self.bulk_email_page.load_universities()
+            except Exception as error:
+                print(
+                    f"Bulk Email university refresh failed: {error}"
+                )
 
-        # A directory change requires a new Gmail match pass, but only
-        # when the Dashboard is currently active.
         if (
             self.gmail_connection_page.connected
             and self.pages.currentIndex() == 0

@@ -4,11 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-# Locate project root and make database.py importable.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from database import Database, STATUSES
+from database import Database, STATUSES, DRAFT_REVIEW_STATUSES
 
 
 class TestDatabase(unittest.TestCase):
@@ -37,10 +37,7 @@ class TestDatabase(unittest.TestCase):
             university["university_name"],
             "Massachusetts Institute of Technology"
         )
-        self.assertEqual(
-            university["current_status"],
-            "Not Contacted"
-        )
+        self.assertEqual(university["current_status"], "Not Contacted")
         self.assertTrue(university["added_at"])
 
     def test_duplicate_email_rejected(self):
@@ -58,8 +55,9 @@ class TestDatabase(unittest.TestCase):
 
         transitions_to_test = [
             "Draft Created",
-            "Approved",
             "Sent",
+            "Awaiting Reply",
+            "Replied",
             "Accepted"
         ]
 
@@ -76,7 +74,7 @@ class TestDatabase(unittest.TestCase):
             if event["event_type"] == "Status Changed"
         ]
 
-        self.assertEqual(len(status_events), 4)
+        self.assertEqual(len(status_events), 5)
 
         transitions = {
             (event["previous_status"], event["new_status"])
@@ -87,9 +85,10 @@ class TestDatabase(unittest.TestCase):
             transitions,
             {
                 ("Not Contacted", "Draft Created"),
-                ("Draft Created", "Approved"),
-                ("Approved", "Sent"),
-                ("Sent", "Accepted")
+                ("Draft Created", "Sent"),
+                ("Sent", "Awaiting Reply"),
+                ("Awaiting Reply", "Replied"),
+                ("Replied", "Accepted")
             }
         )
 
@@ -97,10 +96,13 @@ class TestDatabase(unittest.TestCase):
         university_id = self.add_sample_university()
 
         with self.assertRaises(ValueError):
-            self.db.update_status(
-                university_id,
-                "Maybe Accepted"
-            )
+            self.db.update_status(university_id, "Maybe Accepted")
+
+    def test_approved_is_not_a_university_status(self):
+        self.assertNotIn("Approved", STATUSES)
+
+    def test_approved_remains_a_draft_review_status(self):
+        self.assertIn("Approved", DRAFT_REVIEW_STATUSES)
 
     def test_unchanged_status_does_not_create_event(self):
         university_id = self.add_sample_university()
