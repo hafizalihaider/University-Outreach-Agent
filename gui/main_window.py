@@ -1,4 +1,6 @@
 
+from datetime import datetime
+
 from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -10,6 +12,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QStackedWidget,
 )
+from PySide6.QtGui import QIcon
 
 from gui.dashboard import Dashboard, DashboardHeader
 from gui.universities import UniversitiesPage
@@ -18,7 +21,6 @@ from gui.bulk_email import BulkEmail
 from gui.gmail_connection import GmailConnectionPage
 from gui.gmail_drafts import GmailDraftsPage
 from gui.activity_history import ActivityHistoryPage
-from PySide6.QtGui import QIcon
 from gui.styles import APP_STYLE
 from gui.icons import IconWidget, make_icon
 
@@ -102,10 +104,11 @@ class MainWindow(QMainWindow):
         self.gmail_count_worker = None
         self.gmail_count_refresh_pending = False
 
-        # University-message synchronization
         self.gmail_sync_worker = None
         self.gmail_sync_refresh_pending = False
         self.gmail_sync_pending_reason = None
+
+        self.last_gmail_sync_at = None
 
         self.gmail_sync_timer = QTimer(self)
         self.gmail_sync_timer.setInterval(
@@ -127,6 +130,7 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
 
     def build_ui(self):
+
         central = QWidget()
         self.setCentralWidget(central)
 
@@ -296,8 +300,6 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(17, 25, 17, 20)
         layout.setSpacing(9)
 
-        # BRAND
-
         brand = QFrame()
         brand.setObjectName("SidebarBrand")
 
@@ -342,8 +344,6 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(brand)
         layout.addSpacing(30)
-
-        # NAVIGATION
 
         section = QLabel("WORKSPACE")
         section.setObjectName("SidebarSection")
@@ -474,8 +474,6 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
 
-        # GMAIL CONNECTION STATUS
-
         gmail_panel = QFrame()
         gmail_panel.setObjectName("GmailStatusPanel")
 
@@ -527,8 +525,6 @@ class MainWindow(QMainWindow):
         gmail_layout.addWidget(manage_button)
 
         layout.addWidget(gmail_panel)
-
-        # FOOTER
 
         footer = QLabel(
             "UNIVERSITY OUTREACH AGENT  •  v1.0"
@@ -683,8 +679,10 @@ class MainWindow(QMainWindow):
     # UNIVERSITY MESSAGE SYNCHRONIZATION
     # ---------------------------------------------------------
 
-    def _start_university_message_sync(self, trigger="manual refresh"):
-        """Retrieve and exact-match Gmail messages in a background thread."""
+    def _start_university_message_sync(
+        self,
+        trigger="manual refresh",
+    ):
 
         if not self.gmail_connection_page.connected:
             return
@@ -693,9 +691,11 @@ class MainWindow(QMainWindow):
             self.gmail_sync_worker is not None
             and self.gmail_sync_worker.isRunning()
         ):
+
             if trigger != "scheduled":
                 self.gmail_sync_refresh_pending = True
                 self.gmail_sync_pending_reason = trigger
+
             return
 
         self.gmail_connection_page.diagnostic_label.setText(
@@ -723,6 +723,20 @@ class MainWindow(QMainWindow):
         )
 
         worker.start()
+
+    def _get_stored_message_count(self):
+
+        with self.database.connect() as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM gmail_messages"
+            ).fetchone()[0]
+
+    def _get_stored_association_count(self):
+
+        with self.database.connect() as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM gmail_message_universities"
+            ).fetchone()[0]
 
     def _on_university_sync_succeeded(self, operation, result):
 
@@ -756,9 +770,11 @@ class MainWindow(QMainWindow):
         matched_universities = set()
 
         for message in result:
+
             for university in message.get(
                 "matched_universities", []
             ):
+
                 university_id = university.get("id")
                 university_email = university.get("email", "")
 
@@ -770,30 +786,60 @@ class MainWindow(QMainWindow):
                 if identity:
                     matched_universities.add(identity)
 
+        try:
+
+            stored_messages = self._get_stored_message_count()
+            stored_associations = (
+                self._get_stored_association_count()
+            )
+
+        except Exception as error:
+
+            self.gmail_connection_page.diagnostic_label.setText(
+                "Gmail synchronization retrieved messages, "
+                "but database verification failed: "
+                f"{error}"
+            )
+            return
+
+        self.last_gmail_sync_at = datetime.now().astimezone()
+
+        sync_time = self.last_gmail_sync_at.strftime(
+            "%d-%m-%Y %I:%M:%S %p"
+        )
         summary = (
             "University email synchronization completed. "
-            f"Verified messages: {len(result)} | "
+            f"Verified this sync: {len(result)} | "
             f"Incoming: {incoming} | "
             f"Sent: {sent} | "
             f"Drafts: {drafts} | "
-            f"Matched universities: {len(matched_universities)}. "
-            "Messages are currently retrieved for diagnostics only; "
-            "they have not yet been saved to the application database."
+            f"Matched universities: {len(matched_universities)} | "
+            f"Messages stored in database: {stored_messages} | "
+            f"University associations: {stored_associations} | "
+            f"Last sync: {sync_time}. "
+            "AI classification has not yet been performed."
         )
 
-        self.gmail_connection_page.diagnostic_label.setText(summary)
+        self.gmail_connection_page.diagnostic_label.setText(
+            summary
+        )
 
         print("\n========== UNIVERSITY GMAIL SYNC ==========")
         print(summary)
         print("===========================================\n")
 
-    def _on_university_sync_failed(self, operation, error_message):
+    def _on_university_sync_failed(
+        self,
+        operation,
+        error_message,
+    ):
 
         if operation != "sync_university_messages":
             return
 
         print(
-            f"University Gmail synchronization failed: {error_message}"
+            "University Gmail synchronization failed: "
+            f"{error_message}"
         )
 
         if self.gmail_connection_page.connected:
@@ -859,6 +905,7 @@ class MainWindow(QMainWindow):
             self.gmail_count_worker is not None
             and self.gmail_count_worker.isRunning()
         ):
+
             self.gmail_count_refresh_pending = True
             return
 

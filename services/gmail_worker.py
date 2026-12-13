@@ -2,10 +2,8 @@
 """
 Background Gmail worker for University Outreach Agent.
 
-Runs Gmail API operations outside the GUI thread.
-
-Create a new GmailWorker instance for each operation. Keep a reference
-to the worker until its finished signal is emitted.
+Runs Gmail API operations, message persistence, and AI classification
+outside the GUI thread.
 """
 
 from __future__ import annotations
@@ -16,26 +14,13 @@ from PySide6.QtCore import QThread, Signal
 
 from database import Database
 from services.gmail_client import GmailClient
+from services.ollama_client import OllamaClient
+from services.university_email_filter import classify_incoming_message
 from services.university_gmail_sync import retrieve_university_messages
+from services.university_message_store import UniversityMessageStore
 
 
 class GmailWorker(QThread):
-    """
-    Execute one Gmail operation in a separate thread.
-
-    Supported operations:
-        list_drafts
-        get_draft
-        create_draft
-        delete_draft
-        count_drafts
-        sync_university_messages
-
-    Signals:
-        operation_succeeded(operation, result)
-        operation_failed(operation, error_message)
-    """
-
     operation_succeeded = Signal(str, object)
     operation_failed = Signal(str, str)
 
@@ -47,6 +32,8 @@ class GmailWorker(QThread):
         "count_drafts",
         "sync_university_messages",
     )
+
+    DEFAULT_CLASSIFICATION_MODEL = "qwen3.5:0.8b"
 
     def __init__(
         self,
@@ -65,33 +52,19 @@ class GmailWorker(QThread):
         self.arguments = dict(arguments or {})
 
     def run(self) -> None:
-        """Execute the requested Gmail operation."""
-
         try:
             client = GmailClient()
 
-            if self.operation == "list_drafts":
-                result = self._list_drafts(client)
+            operations = {
+                "list_drafts": self._list_drafts,
+                "get_draft": self._get_draft,
+                "create_draft": self._create_draft,
+                "delete_draft": self._delete_draft,
+                "count_drafts": self._count_drafts,
+                "sync_university_messages": self._sync_university_messages,
+            }
 
-            elif self.operation == "get_draft":
-                result = self._get_draft(client)
-
-            elif self.operation == "create_draft":
-                result = self._create_draft(client)
-
-            elif self.operation == "delete_draft":
-                result = self._delete_draft(client)
-
-            elif self.operation == "count_drafts":
-                result = self._count_drafts(client)
-
-            elif self.operation == "sync_university_messages":
-                result = self._sync_university_messages(client)
-
-            else:
-                raise ValueError(
-                    f"Unsupported Gmail operation: {self.operation}"
-                )
+            result = operations[self.operation](client)
 
             self.operation_succeeded.emit(
                 self.operation,
@@ -104,23 +77,15 @@ class GmailWorker(QThread):
                 str(error),
             )
 
-    def _list_drafts(
-        self,
-        client: GmailClient,
-    ) -> list[dict[str, Any]]:
-        allowed_arguments = {"max_results", "query"}
-
-        self._validate_arguments(allowed_arguments)
+    def _list_drafts(self, client):
+        self._validate_arguments({"max_results", "query"})
 
         return client.list_drafts(
             max_results=self.arguments.get("max_results", 100),
             query=self.arguments.get("query"),
         )
 
-    def _get_draft(
-        self,
-        client: GmailClient,
-    ) -> dict[str, Any]:
+    def _get_draft(self, client):
         self._validate_arguments({"draft_id"})
 
         draft_id = self.arguments.get("draft_id")
@@ -130,11 +95,8 @@ class GmailWorker(QThread):
 
         return client.get_draft(draft_id)
 
-    def _create_draft(
-        self,
-        client: GmailClient,
-    ) -> dict[str, Any]:
-        allowed_arguments = {
+    def _create_draft(self, client):
+        allowed = {
             "to",
             "subject",
             "body",
@@ -143,10 +105,10 @@ class GmailWorker(QThread):
             "thread_id",
         }
 
-        self._validate_arguments(allowed_arguments)
+        self._validate_arguments(allowed)
 
-        required_arguments = {"to", "subject", "body"}
-        missing = required_arguments - self.arguments.keys()
+        required = {"to", "subject", "body"}
+        missing = required - self.arguments.keys()
 
         if missing:
             raise ValueError(
@@ -163,10 +125,7 @@ class GmailWorker(QThread):
             thread_id=self.arguments.get("thread_id"),
         )
 
-    def _delete_draft(
-        self,
-        client: GmailClient,
-    ) -> bool:
+    def _delete_draft(self, client):
         self._validate_arguments({"draft_id"})
 
         draft_id = self.arguments.get("draft_id")
@@ -176,55 +135,177 @@ class GmailWorker(QThread):
 
         return client.delete_draft(draft_id)
 
-    def _count_drafts(
-        self,
-        client: GmailClient,
-    ) -> int:
-        """Return the exact Gmail draft count."""
-
+    def _count_drafts(self, client):
         self._validate_arguments(set())
-
         return client.count_drafts()
 
-    def _sync_university_messages(
-        self,
-        client: GmailClient,
-    ) -> list[dict[str, Any]]:
+    def _sync_university_messages(self, client):
         """
-        Retrieve messages involving active university email addresses.
+        Retrieve, verify, persist, and classify university-related messages.
 
-        Gmail API access and retrieval both run in this worker thread.
-        The retrieval service performs exact-address verification after
-        Gmail candidate searches. This operation does not persist messages,
-        classify them with AI, or modify university statuses.
+        Retrieval performs exact-address verification. Only verified
+        incoming messages are eligible for AI classification.
+
+        Classification is performed only when ai_category is NULL and
+        manual_category is NULL. Existing classifications are preserved.
+
+        This operation never modifies university application statuses.
         """
 
-        self._validate_arguments({"max_results_per_query"})
+        self._validate_arguments({
+            "max_results_per_query",
+            "classification_model",
+        })
 
         max_results = self.arguments.get(
             "max_results_per_query",
             500,
         )
 
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or max_results < 1
+        ):
+            raise ValueError(
+                "max_results_per_query must be a positive integer."
+            )
+
+        classification_model = str(
+            self.arguments.get(
+                "classification_model",
+                self.DEFAULT_CLASSIFICATION_MODEL,
+            )
+        ).strip()
+
+        if not classification_model:
+            raise ValueError(
+                "classification_model cannot be empty."
+            )
+
         database = Database()
         universities = database.get_universities()
 
-        # Avoid unnecessary Gmail API access when the directory is empty.
         if not universities:
             return []
 
         gmail_service = client._get_service()
 
-        return retrieve_university_messages(
+        messages = retrieve_university_messages(
             gmail_service=gmail_service,
             university_rows=universities,
             max_results_per_query=max_results,
             user_id="me",
         )
 
-    def _validate_arguments(self, allowed: set[str]) -> None:
-        """Reject unexpected arguments rather than silently ignoring them."""
+        store = UniversityMessageStore(database)
 
+        storage_result = store.save_messages(messages)
+
+        print(
+            "University Gmail persistence completed: "
+            f"{storage_result['saved']} messages saved/updated, "
+            f"{storage_result['associations']} new university associations, "
+            f"{storage_result['skipped']} skipped."
+        )
+
+        classification_result = self._classify_pending_messages(
+            store=store,
+            model_name=classification_model,
+        )
+
+        print(
+            "University email AI classification completed: "
+            f"{classification_result['classified']} classified, "
+            f"{classification_result['failed']} failed, "
+            f"{classification_result['remaining']} awaiting classification."
+        )
+
+        # Preserve the existing MainWindow result contract.
+        return messages
+
+    def _classify_pending_messages(
+        self,
+        store: UniversityMessageStore,
+        model_name: str,
+    ) -> dict[str, int]:
+        """
+        Classify previously unclassified incoming messages.
+
+        A classification failure does not invalidate successful Gmail
+        retrieval or persistence. Failed records remain unclassified
+        and can be retried during a later synchronization.
+        """
+
+        pending_messages = store.get_pending_incoming_classifications()
+
+        if not pending_messages:
+            return {
+                "classified": 0,
+                "failed": 0,
+                "remaining": 0,
+            }
+
+        ollama = OllamaClient(model=model_name)
+
+        classified = 0
+        failed = 0
+
+        for message in pending_messages:
+            message_id = message["gmail_message_id"]
+
+            subject = message.get("subject") or ""
+            body = message.get("body") or message.get("snippet") or ""
+
+            if not body.strip():
+                failed += 1
+                print(
+                    "Classification skipped: "
+                    f"message {message_id} has no usable body."
+                )
+                continue
+
+            try:
+                result = classify_incoming_message(
+                    ollama_client=ollama,
+                    subject=subject,
+                    body=body,
+                )
+
+                saved = store.save_ai_classification(
+                    gmail_message_id=message_id,
+                    category=result["category"],
+                    confidence=result["confidence"],
+                    rationale=result["rationale"],
+                )
+
+                if saved:
+                    classified += 1
+                else:
+                    # A manual category or another completed classification
+                    # may have been saved before this update.
+                    print(
+                        "Classification result not applied: "
+                        f"message {message_id} was already classified "
+                        "or manually categorized."
+                    )
+
+            except Exception as error:
+                failed += 1
+                print(
+                    "AI classification failed for "
+                    f"message {message_id}: {error}"
+                )
+
+        remaining = len(store.get_pending_incoming_classifications())
+
+        return {
+            "classified": classified,
+            "failed": failed,
+            "remaining": remaining,
+        }
+
+    def _validate_arguments(self, allowed: set[str]) -> None:
         unexpected = self.arguments.keys() - allowed
 
         if unexpected:
