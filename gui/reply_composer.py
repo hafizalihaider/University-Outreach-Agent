@@ -52,6 +52,7 @@ class ReplyComposerDialog(QDialog):
         self.database = database
         self.method = method
         self.selected_method = None
+        self._drag_offset = None
 
         self.setWindowTitle("Choose Reply Method")
         self.setWindowFlags(
@@ -61,7 +62,6 @@ class ReplyComposerDialog(QDialog):
         self.setModal(True)
         self.setFixedSize(540, 450)
 
-        self._drag_offset = None
         self._build_ui()
         self._apply_style()
 
@@ -70,10 +70,10 @@ class ReplyComposerDialog(QDialog):
         outer.setContentsMargins(1, 1, 1, 1)
         outer.setSpacing(0)
 
-        title_bar = QFrame()
-        title_bar.setObjectName("TitleBar")
+        self.title_bar = QFrame()
+        self.title_bar.setObjectName("TitleBar")
 
-        title_layout = QHBoxLayout(title_bar)
+        title_layout = QHBoxLayout(self.title_bar)
         title_layout.setContentsMargins(17, 7, 9, 7)
 
         title = QLabel("Choose Reply Method")
@@ -87,8 +87,7 @@ class ReplyComposerDialog(QDialog):
         close.clicked.connect(self.reject)
         title_layout.addWidget(close)
 
-        outer.addWidget(title_bar)
-        self.title_bar = title_bar
+        outer.addWidget(self.title_bar)
 
         content = QFrame()
         root = QVBoxLayout(content)
@@ -108,7 +107,6 @@ class ReplyComposerDialog(QDialog):
             "font-size:11px;color:#91A5BD;"
         )
         root.addWidget(subtitle)
-
         root.addSpacing(9)
 
         self.method_cards = {}
@@ -119,6 +117,7 @@ class ReplyComposerDialog(QDialog):
             card.setCursor(Qt.CursorShape.PointingHandCursor)
             card.setMinimumHeight(76)
             card.setText(f"{label}\n{description}")
+
             card.setStyleSheet(
                 f"""
                 QPushButton#MethodCard {{
@@ -212,6 +211,7 @@ class ReplyComposerDialog(QDialog):
         }
 
         workflow_class = workflows.get(method)
+
         if workflow_class is None:
             return
 
