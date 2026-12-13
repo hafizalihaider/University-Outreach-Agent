@@ -14,7 +14,9 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from database import Database
 from services.gmail_client import GmailClient
+from services.university_gmail_sync import retrieve_university_messages
 
 
 class GmailWorker(QThread):
@@ -27,6 +29,7 @@ class GmailWorker(QThread):
         create_draft
         delete_draft
         count_drafts
+        sync_university_messages
 
     Signals:
         operation_succeeded(operation, result)
@@ -42,6 +45,7 @@ class GmailWorker(QThread):
         "create_draft",
         "delete_draft",
         "count_drafts",
+        "sync_university_messages",
     )
 
     def __init__(
@@ -80,6 +84,9 @@ class GmailWorker(QThread):
 
             elif self.operation == "count_drafts":
                 result = self._count_drafts(client)
+
+            elif self.operation == "sync_university_messages":
+                result = self._sync_university_messages(client)
 
             else:
                 raise ValueError(
@@ -178,6 +185,42 @@ class GmailWorker(QThread):
         self._validate_arguments(set())
 
         return client.count_drafts()
+
+    def _sync_university_messages(
+        self,
+        client: GmailClient,
+    ) -> list[dict[str, Any]]:
+        """
+        Retrieve messages involving active university email addresses.
+
+        Gmail API access and retrieval both run in this worker thread.
+        The retrieval service performs exact-address verification after
+        Gmail candidate searches. This operation does not persist messages,
+        classify them with AI, or modify university statuses.
+        """
+
+        self._validate_arguments({"max_results_per_query"})
+
+        max_results = self.arguments.get(
+            "max_results_per_query",
+            500,
+        )
+
+        database = Database()
+        universities = database.get_universities()
+
+        # Avoid unnecessary Gmail API access when the directory is empty.
+        if not universities:
+            return []
+
+        gmail_service = client._get_service()
+
+        return retrieve_university_messages(
+            gmail_service=gmail_service,
+            university_rows=universities,
+            max_results_per_query=max_results,
+            user_id="me",
+        )
 
     def _validate_arguments(self, allowed: set[str]) -> None:
         """Reject unexpected arguments rather than silently ignoring them."""
