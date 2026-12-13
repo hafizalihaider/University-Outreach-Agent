@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PySide6.QtCore import (
     Qt,
@@ -33,8 +33,6 @@ from gui.icons import make_icon
 # UNIVERSITY LIFECYCLE STATUSES
 # ============================================================
 
-# Approved is a draft-review status, not a university status.
-# Awaiting Reply is a legacy status and is normalized to Sent.
 STATUS_ORDER = (
     "Not Contacted",
     "Draft Created",
@@ -69,21 +67,64 @@ KPI_COLORS = {
     "Responses": "#55D6A3",
 }
 
-# Incoming messages count as responses only when the university
-# was already in a confirmed sent/reply lifecycle stage.
 RESPONSE_ELIGIBLE_STATUSES = (
     "Sent",
-    "Awaiting Reply",  # Legacy records
+    "Awaiting Reply",
     "Replied",
     "Accepted",
     "Declined",
 )
+
+DRAFT_KPI_WINDOW_HOURS = 24
 
 
 def normalize_status(status):
     """Convert legacy status values to the current lifecycle model."""
     status = str(status or "").strip()
     return LEGACY_STATUS_MAP.get(status, status)
+
+
+def parse_datetime(value):
+    """
+    Parse a stored ISO datetime safely.
+
+    Naive timestamps are interpreted in the computer's local timezone.
+    Timezone-aware timestamps retain their original timezone.
+    """
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(
+            str(value).strip().replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+
+        return parsed
+
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def is_within_previous_24_hours(timestamp, now=None):
+    """Return True when a timestamp falls within the previous 24 hours."""
+    parsed = parse_datetime(timestamp)
+
+    if parsed is None:
+        return False
+
+    now = now or datetime.now().astimezone()
+
+    if now.tzinfo is None:
+        now = now.astimezone()
+
+    parsed = parsed.astimezone(now.tzinfo)
+
+    cutoff = now - timedelta(hours=DRAFT_KPI_WINDOW_HOURS)
+
+    return cutoff <= parsed <= now
 
 
 # ============================================================
@@ -600,7 +641,7 @@ class StatusDonut(QWidget):
         painter.drawText(
             QRectF(0, center_y + 8, self.width(), 19),
             Qt.AlignmentFlag.AlignCenter,
-            "UNIVERSITIES",
+            "PIPELINE ITEMS",
         )
 
         painter.end()
@@ -825,16 +866,23 @@ class StatusRow(QWidget):
 # ============================================================
 
 class PipelineGroup(QWidget):
-    """Expandable university group."""
+    """Expandable university or individual-draft group."""
 
     expansion_changed = Signal(object, bool)
 
-    def __init__(self, status, universities, start_count=0):
+    def __init__(
+        self,
+        status,
+        universities,
+        start_count=0,
+    ):
         super().__init__()
 
         self.status = status
         self.accent = STATUS_COLORS[status]
         self._children_animation = None
+
+        self.is_draft_group = status == "Draft Created"
 
         self.setObjectName("PipelineGroup")
         self.setStyleSheet(
@@ -917,7 +965,11 @@ class PipelineGroup(QWidget):
         self.children_layout.setContentsMargins(28, 5, 5, 9)
         self.children_layout.setSpacing(7)
 
-        section_label = QLabel("UNIVERSITIES")
+        section_label = QLabel(
+            "INDIVIDUAL DRAFTS"
+            if self.is_draft_group
+            else "UNIVERSITIES"
+        )
         section_label.setStyleSheet("""
             color: #8297AF;
             background: transparent;
@@ -1004,7 +1056,7 @@ class PipelineGroup(QWidget):
         outer.addWidget(self.children_panel)
 
         self.toggle.toggled.connect(self._on_toggle)
-        self.count_label.set_animated_value(len(universities))
+        self.count_label.set_animated_value(start_count)
 
     def _on_toggle(self, expanded):
         self._toggle_children(expanded)
@@ -1088,7 +1140,7 @@ class PipelineGroup(QWidget):
 # ============================================================
 
 class Dashboard(QWidget):
-    """Live dashboard backed by SQLite."""
+    """Dashboard backed by current SQLite records and activity."""
 
     def __init__(self, database):
         super().__init__()
@@ -1123,7 +1175,7 @@ class Dashboard(QWidget):
             (
                 "Drafts Created",
                 "mail",
-                "Individual saved email drafts",
+                "Drafts created in the previous 24 hours",
             ),
             (
                 "Emails Sent",
@@ -1133,7 +1185,7 @@ class Dashboard(QWidget):
             (
                 "Responses",
                 "check",
-                "Matched incoming university emails",
+                "Classified incoming university emails",
             ),
         )
 
@@ -1186,7 +1238,7 @@ class Dashboard(QWidget):
         status_heading.addStretch(1)
 
         status_subtitle = QLabel(
-            "University application distribution."
+            "Current distribution of your outreach pipeline."
         )
         status_subtitle.setObjectName("PanelSubtitle")
         status_subtitle.setWordWrap(True)
@@ -1211,7 +1263,7 @@ class Dashboard(QWidget):
             Qt.AlignmentFlag.AlignHCenter,
         )
 
-        total_applications = QLabel("TOTAL UNIVERSITIES")
+        total_applications = QLabel("CURRENT PIPELINE ITEMS")
         total_applications.setAlignment(
             Qt.AlignmentFlag.AlignHCenter
         )
@@ -1297,7 +1349,7 @@ class Dashboard(QWidget):
         pipeline_heading.addStretch(1)
 
         pipeline_subtitle = QLabel(
-            "Expand a status to inspect its universities."
+            "All current records from your outreach history."
         )
         pipeline_subtitle.setObjectName("PanelSubtitle")
         pipeline_subtitle.setWordWrap(True)
@@ -1396,47 +1448,89 @@ class Dashboard(QWidget):
     # DATABASE ACCESS
     # --------------------------------------------------------
 
-    def _get_draft_count(self):
+    def _get_draft_records(self):
         """
-        Count actual generated draft records.
+        Retrieve all draft records currently retained for active
+        universities.
 
-        This deliberately does not count universities whose status
-        happens to be Draft Created.
+        This is the source for:
+        - Application Status / Draft Created.
+        - University Pipeline / Draft Created.
+
+        There is deliberately no 24-hour filter here.
         """
         with self.database.connect() as connection:
-            row = connection.execute("""
-                SELECT COUNT(*) AS total
-                FROM generated_email_drafts
-            """).fetchone()
+            rows = connection.execute("""
+                SELECT
+                    d.id AS draft_id,
+                    d.university_id,
+                    d.campaign_id,
+                    d.recipient_email,
+                    d.subject,
+                    d.review_status,
+                    d.created_at,
+                    u.university_name,
+                    u.country
+                FROM generated_email_drafts AS d
+                INNER JOIN universities AS u
+                    ON u.id = d.university_id
+                WHERE u.archived_at IS NULL
+                ORDER BY
+                    d.created_at DESC,
+                    d.id DESC
+            """).fetchall()
 
-        return int(row["total"] if row else 0)
+        return [dict(row) for row in rows]
+
+    def _get_draft_count(self, draft_records=None):
+        """
+        Count drafts created in the previous 24 hours.
+
+        This method is used exclusively by the Drafts Created KPI.
+        It does not determine the Draft Created pipeline count.
+        """
+        if draft_records is None:
+            draft_records = self._get_draft_records()
+
+        now = datetime.now().astimezone()
+
+        return sum(
+            1
+            for draft in draft_records
+            if is_within_previous_24_hours(
+                draft.get("created_at"),
+                now,
+            )
+        )
 
     def _get_sent_count(self):
         """
-        Count distinct Gmail-confirmed sent messages.
+        Count all distinct Gmail-confirmed sent messages.
 
-        A university can receive multiple sent emails. Each distinct
-        Gmail message ID is counted once.
+        This remains a cumulative count.
         """
         with self.database.connect() as connection:
             row = connection.execute("""
                 SELECT COUNT(
-                    DISTINCT NULLIF(TRIM(gmail_message_id), '')
+                    DISTINCT NULLIF(TRIM(a.gmail_message_id), '')
                 ) AS total
-                FROM activity_history
-                WHERE event_type = 'Email Sent'
-                  AND gmail_message_id IS NOT NULL
-                  AND TRIM(gmail_message_id) != ''
+                FROM activity_history AS a
+                INNER JOIN universities AS u
+                    ON u.id = a.university_id
+                WHERE u.archived_at IS NULL
+                  AND a.event_type = 'Email Sent'
+                  AND a.gmail_message_id IS NOT NULL
+                  AND TRIM(a.gmail_message_id) != ''
             """).fetchone()
 
         return int(row["total"] if row else 0)
 
     def _get_response_count(self):
         """
-        Count distinct incoming university messages.
+        Count all distinct classified incoming university messages.
 
-        Incoming classifications recorded against universities that
-        had no confirmed sent-outreach lifecycle are excluded.
+        The actual university status is determined by the saved
+        classification: Replied, Accepted, or Declined.
         """
         placeholders = ",".join(
             "?" for _ in RESPONSE_ELIGIBLE_STATUSES
@@ -1444,13 +1538,16 @@ class Dashboard(QWidget):
 
         query = f"""
             SELECT COUNT(
-                DISTINCT NULLIF(TRIM(gmail_message_id), '')
+                DISTINCT NULLIF(TRIM(a.gmail_message_id), '')
             ) AS total
-            FROM activity_history
-            WHERE event_type = 'Incoming Email Classified'
-              AND gmail_message_id IS NOT NULL
-              AND TRIM(gmail_message_id) != ''
-              AND previous_status IN ({placeholders})
+            FROM activity_history AS a
+            INNER JOIN universities AS u
+                ON u.id = a.university_id
+            WHERE u.archived_at IS NULL
+              AND a.event_type = 'Incoming Email Classified'
+              AND a.gmail_message_id IS NOT NULL
+              AND TRIM(a.gmail_message_id) != ''
+              AND a.previous_status IN ({placeholders})
         """
 
         with self.database.connect() as connection:
@@ -1463,34 +1560,58 @@ class Dashboard(QWidget):
 
     def _get_dashboard_data(self):
         """
-        Build dashboard values from actual database records.
+        Build the dashboard snapshot.
 
-        University stage counts are calculated from the university
-        records themselves. The three email-related metrics are
-        calculated from their respective database tables/events.
+        Drafts Created KPI:
+            Drafts created during the previous 24 hours.
+
+        Application Status / Draft Created:
+            All individual draft records currently retained.
+
+        University Pipeline / Draft Created:
+            The same individual draft records.
+
+        Other lifecycle categories:
+            Active universities grouped by persisted current_status.
         """
         universities = self.database.get_universities()
+
+        # Retrieve the full current draft collection once.
+        draft_records = self._get_draft_records()
 
         status_counts = {
             status: 0
             for status in STATUS_ORDER
         }
 
+        # University lifecycle categories.
         for university in universities:
             status = normalize_status(
                 university.get("current_status")
             )
 
+            # Draft Created is not counted from university rows.
+            # It is counted from actual individual draft records.
+            if status == "Draft Created":
+                continue
+
             if status in status_counts:
                 status_counts[status] += 1
 
+        # Current Draft Created status: all draft records.
+        status_counts["Draft Created"] = len(draft_records)
+
+        # Recent Drafts KPI: only drafts created within 24 hours.
+        recent_drafts = self._get_draft_count(draft_records)
+
         return {
             "total": len(universities),
-            "drafts": self._get_draft_count(),
+            "drafts": recent_drafts,
             "sent": self._get_sent_count(),
             "responses": self._get_response_count(),
             "status_counts": status_counts,
             "universities": universities,
+            "draft_records": draft_records,
         }
 
     # --------------------------------------------------------
@@ -1498,7 +1619,7 @@ class Dashboard(QWidget):
     # --------------------------------------------------------
 
     def refresh(self):
-        """Reload dashboard values from SQLite."""
+        """Reload the dashboard from SQLite."""
 
         try:
             data = self._get_dashboard_data()
@@ -1508,11 +1629,17 @@ class Dashboard(QWidget):
             return
 
         self.kpi_cards["Universities"].set_value(data["total"])
+
+        # This KPI is intentionally a rolling 24-hour count.
         self.kpi_cards["Drafts Created"].set_value(data["drafts"])
+
         self.kpi_cards["Emails Sent"].set_value(data["sent"])
         self.kpi_cards["Responses"].set_value(data["responses"])
 
         counts = data["status_counts"]
+
+        # The donut represents pipeline items:
+        # draft records plus universities in other statuses.
         total = sum(counts.values())
 
         self.donut.set_data(counts)
@@ -1525,7 +1652,10 @@ class Dashboard(QWidget):
             )
             row.set_data(counts[status], fraction)
 
-        self._refresh_pipeline(data["universities"])
+        self._refresh_pipeline(
+            data["universities"],
+            data["draft_records"],
+        )
 
     # --------------------------------------------------------
     # PIPELINE EXPANSION
@@ -1545,7 +1675,18 @@ class Dashboard(QWidget):
     # REFRESH UNIVERSITY PIPELINE
     # --------------------------------------------------------
 
-    def _refresh_pipeline(self, universities):
+    def _refresh_pipeline(self, universities, draft_records=None):
+        """
+        Display the current pipeline.
+
+        Draft Created:
+            One row per current individual draft record.
+
+        Other statuses:
+            One row per active university in its persisted status.
+
+        The pipeline has no date restriction.
+        """
         self.pipeline_groups.clear()
 
         while self.pipeline_content_layout.count():
@@ -1555,33 +1696,67 @@ class Dashboard(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
+        draft_records = draft_records or []
+
         grouped = defaultdict(list)
 
+        # Draft Created: individual draft records.
+        for draft in draft_records:
+            grouped["Draft Created"].append({
+                "id": draft.get("draft_id"),
+                "university_id": draft.get("university_id"),
+                "university_name": draft.get("university_name"),
+                "country": draft.get("country"),
+                "recipient_email": draft.get("recipient_email"),
+                "subject": draft.get("subject"),
+                "review_status": draft.get("review_status"),
+                "created_at": draft.get("created_at"),
+                "campaign_id": draft.get("campaign_id"),
+            })
+
+        # Remaining statuses: university records.
         for university in universities:
             status = normalize_status(
                 university.get("current_status")
             )
 
-            # Normalize legacy records for display.
+            if status == "Draft Created":
+                continue
+
             if status in STATUS_ORDER:
                 grouped[status].append(university)
 
-        # Display statuses in lifecycle order.
+        # Render all six categories in lifecycle order.
         for status in STATUS_ORDER:
-            records = sorted(
-                grouped.get(status, []),
-                key=lambda record: (
-                    str(
-                        record.get("university_name") or ""
-                    ).casefold(),
-                    int(record.get("id") or 0),
-                ),
-            )
+            records = grouped.get(status, [])
+
+            if status == "Draft Created":
+                records = sorted(
+                    records,
+                    key=lambda record: (
+                        str(
+                            record.get("university_name") or ""
+                        ).casefold(),
+                        str(record.get("created_at") or ""),
+                        int(record.get("id") or 0),
+                    ),
+                    reverse=True,
+                )
+            else:
+                records = sorted(
+                    records,
+                    key=lambda record: (
+                        str(
+                            record.get("university_name") or ""
+                        ).casefold(),
+                        int(record.get("id") or 0),
+                    ),
+                )
 
             group = PipelineGroup(
                 status,
                 records,
-                start_count=0,
+                start_count=len(records),
             )
 
             group.expansion_changed.connect(
@@ -1591,9 +1766,9 @@ class Dashboard(QWidget):
             self.pipeline_groups.append(group)
             self.pipeline_content_layout.addWidget(group)
 
-        if not universities:
+        if not universities and not draft_records:
             empty = QLabel(
-                "No active universities have been added yet."
+                "No university or draft records have been added yet."
             )
             empty.setObjectName("PipelineEmpty")
             empty.setWordWrap(True)
