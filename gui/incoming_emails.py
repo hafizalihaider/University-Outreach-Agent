@@ -1773,20 +1773,10 @@ class IncomingEmailsPage(QWidget):
             )
             return
 
-        from gui.reply_composer import (
-            ReplyMethodSelectionDialog,
-            ReplyComposerDialog,
-        )
-
-        method_dialog = ReplyMethodSelectionDialog(self)
-
-        if method_dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
         composer = ReplyComposerDialog(
             original_message=dict(message),
             database=self.database,
-            method=method_dialog.selected_method,
+            method="choose",
             parent=self,
         )
 

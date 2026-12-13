@@ -113,29 +113,54 @@ class AppDialog(QDialog):
 
 
 class ReplyMethodSelectionDialog(AppDialog):
+    """Three-option method picker. This dialog only selects the reply method."""
+
     def __init__(self, parent=None):
-        super().__init__("Choose Reply Method", parent, 500)
+        super().__init__("Choose Reply Method", parent, 540)
         self.selected_method = None
         root = self.content_layout
+        root.setSpacing(12)
+
         heading = QLabel("How would you like to reply?")
-        heading.setStyleSheet("font-size: 18px; font-weight: 800; color: #F1F6FF;")
-        note = QLabel("Choose a starting point. You can review and edit the reply before saving.")
+        heading.setStyleSheet("font-size:18px; font-weight:800; color:#F1F6FF;")
+        note = QLabel("Select a method to continue.")
         note.setObjectName("Muted")
-        note.setWordWrap(True)
         root.addWidget(heading)
         root.addWidget(note)
+        root.addSpacing(3)
+
         options = [
-            ("template", "Use an Email Template", "Start with one of your saved templates."),
-            ("ai", "Write with AI", "Generate a reply using the original conversation."),
-            ("manual", "Write Myself", "Compose a reply from a blank editor."),
+            ("✉", "template", "Use Template", "Load a previously saved email template."),
+            ("✦", "ai", "Write with AI", "Generate a reply using the university's incoming email as context."),
+            ("✎", "manual", "Write Manually", "Start with a blank reply and write it yourself."),
         ]
-        for method, title, description in options:
+        for symbol, method, title, description in options:
             card = QPushButton()
-            card.setMinimumHeight(66)
-            card.setStyleSheet("text-align:left; padding:10px 13px; font-size:12px;")
-            card.setText(f"{title}\n{description}")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setMinimumHeight(82)
+            card.setText(f"{symbol}     {title}\n          {description}")
+            card.setStyleSheet("""
+                QPushButton {
+                    text-align: left;
+                    white-space: pre-wrap;
+                    background: #13243A;
+                    color: #F1F6FF;
+                    border: 1px solid #29415D;
+                    border-radius: 9px;
+                    padding: 13px 16px;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                QPushButton:hover {
+                    background: #1A304A;
+                    border: 1px solid #45B9F2;
+                }
+                QPushButton:pressed { background: #203B57; }
+            """)
             card.clicked.connect(lambda checked=False, value=method: self._choose(value))
             root.addWidget(card)
+
+        root.addSpacing(2)
         footer = QHBoxLayout()
         footer.addStretch(1)
         cancel = QPushButton("Cancel")
