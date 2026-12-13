@@ -15,12 +15,13 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QIcon
 
 from gui.dashboard import Dashboard, DashboardHeader
+from gui.draft_emials import GmailDraftsPage
+from gui.sent_emails import SentEmailsPage
+from gui.incoming_emails import IncomingEmailsPage
 from gui.universities import UniversitiesPage
 from gui.email_template import EmailTemplatePage
 from gui.bulk_email import BulkEmail
 from gui.gmail_connection import GmailConnectionPage
-from gui.gmail_drafts import GmailDraftsPage
-from gui.email_correspondence import EmailCorrespondencePage
 from gui.activity_history import ActivityHistoryPage
 from gui.styles import APP_STYLE
 from gui.icons import IconWidget, make_icon
@@ -39,55 +40,61 @@ class MainWindow(QMainWindow):
             "UNIVERSITY OUTREACH COMMAND CENTER",
         ),
         1: (
+            "Gmail Drafts",
+            "Review, search, and manage drafts stored in Gmail.",
+            "GMAIL DRAFT MANAGEMENT",
+        ),
+        2: (
+            "Sent Emails",
+            "Review emails successfully sent to universities "
+            "and inspect their complete message history.",
+            "SENT EMAIL RECORDS",
+        ),
+        3: (
+            "Incoming Emails",
+            "Review incoming university emails and replies, "
+            "and respond within existing Gmail conversations.",
+            "UNIVERSITY INCOMING CORRESPONDENCE",
+        ),
+        4: (
             "Universities",
             "Manage institutions, contact details, and outreach progress.",
             "UNIVERSITY DIRECTORY",
         ),
-        2: (
+        5: (
             "Email Template",
             "Create and manage reusable personalized outreach messages.",
             "EMAIL PERSONALIZATION",
         ),
-        3: (
+        6: (
             "Bulk Email",
             "Generate separate university-specific outreach drafts "
-            "using local AI, then review and approve each message.",
+            "using local AI, then review each message.",
             "LOCAL AI OUTREACH GENERATION",
         ),
-        4: (
+        7: (
             "Gmail Connection",
-            "Authorize and manage the Google account used for Gmail drafts.",
+            "Authorize and manage the Google account used for Gmail.",
             "GOOGLE ACCOUNT AUTHORIZATION",
         ),
-        5: (
-            "Gmail Drafts",
-            "Review, search, and manage drafts stored in your Gmail account.",
-            "GMAIL DRAFT MANAGEMENT",
-        ),
-        6: (
+        8: (
             "Activity History",
-            "Review application events, Gmail operations, and AI workflows.",
+            "Review application events, Gmail operations, "
+            "and AI workflows.",
             "APPLICATION ACTIVITY LOG",
-        ),
-        7: (
-            "Email Correspondence",
-            "Review incoming university replies, sent emails, "
-            "and their AI classifications.",
-            "UNIVERSITY EMAIL CORRESPONDENCE",
         ),
     }
 
-    # icon, label, stacked page index, optional correspondence direction
     NAVIGATION_ITEMS = [
         ("dashboard", "Dashboard", 0, None),
-        ("university", "Universities", 1, None),
-        ("mail", "Email Template", 2, None),
-        ("send", "Bulk Email", 3, None),
-        ("outreach", "Gmail Connection", 4, None),
-        ("mail", "Incoming", 7, "incoming"),
-        ("send", "Sent Emails", 7, "sent"),
-        ("mail", "Gmail Drafts", 5, None),
-        ("history", "Activity History", 6, None),
+        ("mail", "Gmail Drafts", 1, "drafts"),
+        ("send", "Sent Emails", 2, "sent"),
+        ("mail", "Incoming Emails", 3, "incoming"),
+        ("university", "Universities", 4, None),
+        ("mail", "Email Template", 5, None),
+        ("send", "Bulk Email", 6, None),
+        ("outreach", "Gmail Connection", 7, None),
+        ("history", "Activity History", 8, None),
     ]
 
     NAV_BUTTON_HEIGHT = 49
@@ -103,7 +110,7 @@ class MainWindow(QMainWindow):
         self.navigation_buttons = []
         self.navigation_icons = []
         self.navigation_targets = []
-        self.navigation_directions = []
+        self.navigation_badge_keys = []
         self.navigation_custom_labels = {}
 
         self.gmail_status_icon = None
@@ -168,21 +175,40 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(sidebar)
         main_layout.addWidget(content_area, 1)
 
+        self._refresh_correspondence_counts()
+
     # ---------------------------------------------------------
     # PAGE INITIALIZATION
     # ---------------------------------------------------------
 
     def _initialize_pages(self):
         self.dashboard = Dashboard(self.database)
-        self.universities_page = UniversitiesPage(self.database)
-        self.email_template_page = EmailTemplatePage(self.database)
-        self.bulk_email_page = BulkEmail(self.database)
 
-        self.gmail_connection_page = GmailConnectionPage(
+        self.gmail_drafts_page = GmailDraftsPage(
             self.database
         )
 
-        self.gmail_drafts_page = GmailDraftsPage(
+        self.sent_emails_page = SentEmailsPage(
+            self.database
+        )
+
+        self.incoming_emails_page = IncomingEmailsPage(
+            self.database
+        )
+
+        self.universities_page = UniversitiesPage(
+            self.database
+        )
+
+        self.email_template_page = EmailTemplatePage(
+            self.database
+        )
+
+        self.bulk_email_page = BulkEmail(
+            self.database
+        )
+
+        self.gmail_connection_page = GmailConnectionPage(
             self.database
         )
 
@@ -191,20 +217,16 @@ class MainWindow(QMainWindow):
             self.activity_logger,
         )
 
-        self.email_correspondence_page = EmailCorrespondencePage(
-            self.database
-        )
-
-        # Existing page indices are preserved.
         self.content_pages = {
             0: self.dashboard,
-            1: self.universities_page,
-            2: self.email_template_page,
-            3: self.bulk_email_page,
-            4: self.gmail_connection_page,
-            5: self.gmail_drafts_page,
-            6: self.activity_history_page,
-            7: self.email_correspondence_page,
+            1: self.gmail_drafts_page,
+            2: self.sent_emails_page,
+            3: self.incoming_emails_page,
+            4: self.universities_page,
+            5: self.email_template_page,
+            6: self.bulk_email_page,
+            7: self.gmail_connection_page,
+            8: self.activity_history_page,
         }
 
         for page in self.content_pages.values():
@@ -356,7 +378,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(section)
         layout.addSpacing(5)
 
-        for icon_name, name, page_index, direction in (
+        for icon_name, name, page_index, badge_key in (
             self.NAVIGATION_ITEMS
         ):
             button = QPushButton()
@@ -369,32 +391,27 @@ class MainWindow(QMainWindow):
             button.setCheckable(True)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-            active = (
-                page_index == 0
-                and direction is None
-            )
-
+            active = page_index == 0
             button.setChecked(active)
 
             self._apply_navigation_style(button, active)
 
             button.clicked.connect(
-                lambda checked=False, target=page_index,
-                selected_direction=direction:
-                self.navigate_to(target, selected_direction)
+                lambda checked=False, target=page_index:
+                self.navigate_to(target)
             )
 
             self.navigation_buttons.append(button)
             self.navigation_icons.append(icon_name)
             self.navigation_targets.append(page_index)
-            self.navigation_directions.append(direction)
+            self.navigation_badge_keys.append(badge_key)
 
-            if direction in ("incoming", "sent") or name == "Gmail Drafts":
+            if badge_key is not None:
                 self._build_badged_navigation_button(
                     button,
                     icon_name,
                     name,
-                    direction,
+                    badge_key,
                     active,
                 )
             else:
@@ -455,7 +472,7 @@ class MainWindow(QMainWindow):
             Qt.CursorShape.PointingHandCursor
         )
         manage_button.clicked.connect(
-            lambda: self.navigate_to(4)
+            lambda: self.navigate_to(7)
         )
 
         gmail_layout.addLayout(gmail_heading)
@@ -479,7 +496,7 @@ class MainWindow(QMainWindow):
         button,
         icon_name,
         name,
-        direction,
+        badge_key,
         active,
     ):
         button.setIcon(QIcon())
@@ -527,10 +544,10 @@ class MainWindow(QMainWindow):
         button_layout.addWidget(text_label, 1)
         button_layout.addWidget(count_label)
 
-        if direction in ("incoming", "sent"):
-            self.correspondence_count_labels[direction] = count_label
-        else:
+        if badge_key == "drafts":
             self.gmail_drafts_count_label = count_label
+        else:
+            self.correspondence_count_labels[badge_key] = count_label
 
         self.navigation_custom_labels[button] = {
             "icon": icon_label,
@@ -542,7 +559,7 @@ class MainWindow(QMainWindow):
     # NAVIGATION
     # ---------------------------------------------------------
 
-    def navigate_to(self, page_index, direction=None):
+    def navigate_to(self, page_index):
         if not isinstance(page_index, int):
             return
 
@@ -550,7 +567,7 @@ class MainWindow(QMainWindow):
             return
 
         self.pages.setCurrentIndex(page_index)
-        self._update_navigation_buttons(page_index, direction)
+        self._update_navigation_buttons(page_index)
 
         self.header_panel.set_page_info(
             *self.PAGE_INFO[page_index]
@@ -558,33 +575,14 @@ class MainWindow(QMainWindow):
 
         self._refresh_page(page_index)
 
-        if page_index == 5:
+        if page_index == 1:
             self._refresh_gmail_draft_count()
 
-        elif page_index == 7 and direction:
-            self.email_correspondence_page.open_direction(
-                direction
-            )
-
-    def _update_navigation_buttons(
-        self,
-        active_page,
-        active_direction=None,
-    ):
+    def _update_navigation_buttons(self, active_page):
         for index, button in enumerate(self.navigation_buttons):
-            target_page = self.navigation_targets[index]
-            target_direction = self.navigation_directions[index]
-
-            is_active = target_page == active_page
-
-            if target_page == 7:
-                is_active = (
-                    target_page == active_page
-                    and target_direction == active_direction
-                )
-
-            elif active_page == 7:
-                is_active = False
+            is_active = (
+                self.navigation_targets[index] == active_page
+            )
 
             button.setChecked(is_active)
             self._apply_navigation_style(button, is_active)
@@ -633,12 +631,27 @@ class MainWindow(QMainWindow):
                     f"(page {page_index}): {error}"
                 )
 
+    def _refresh_correspondence_pages(self):
+        for page in (
+            self.sent_emails_page,
+            self.incoming_emails_page,
+        ):
+            refresh_method = getattr(page, "refresh", None)
+
+            if callable(refresh_method):
+                try:
+                    refresh_method()
+                except Exception as error:
+                    print(
+                        f"Correspondence page refresh failed: {error}"
+                    )
+
     # ---------------------------------------------------------
     # CORRESPONDENCE COUNTS
     # ---------------------------------------------------------
 
     def _refresh_correspondence_counts(self):
-        """Read total stored messages for incoming and sent directions."""
+        """Read stored incoming and sent message totals."""
         try:
             with self.database.connect() as connection:
                 rows = connection.execute("""
@@ -899,9 +912,7 @@ class MainWindow(QMainWindow):
         self.gmail_connection_page.diagnostic_label.setText(summary)
 
         self._refresh_correspondence_counts()
-
-        if self.pages.currentIndex() == 7:
-            self.email_correspondence_page.refresh()
+        self._refresh_correspondence_pages()
 
         print("\n========== UNIVERSITY GMAIL SYNC ==========")
         print(summary)
@@ -1093,4 +1104,3 @@ class MainWindow(QMainWindow):
             self._start_university_message_sync(
                 "university directory update"
             )
-
