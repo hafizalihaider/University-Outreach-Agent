@@ -1,536 +1,1014 @@
+"""
+Incoming Emails page for University Outreach Agent.
 
-"""Incoming Emails page for the University Outreach Agent."""
+Displays verified university-related incoming Gmail messages using the same
+integrated card/list and preview layout as Draft Emails.
+
+Gmail synchronization runs in a background GmailWorker. The local
+UniversityMessageStore is the persistent source for the displayed messages.
+Reply requests are emitted to the main window with the original message,
+including its Gmail thread ID, so the existing reply workflow can preserve
+the conversation.
+"""
+
+from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from typing import Any
+from gui.reply_composer import ReplyComposerDialog
+from PySide6.QtCore import Qt, Signal, QSize, QUrl, QRectF, QPointF
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QDesktopServices,
+)
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QTableWidget, QTableWidgetItem, QHeaderView,
-    QAbstractItemView, QTextEdit, QSplitter, QMessageBox,
+    QWidget,
     QFrame,
+    QLabel,
+    QPushButton,
+    QLineEdit,
+    QTextEdit,
+    QVBoxLayout,
+    QHBoxLayout,
+    QSplitter,
+    QListWidget,
+    QListWidgetItem,
+    QAbstractItemView,
+    QApplication,
 )
 
 from services.university_message_store import UniversityMessageStore
 
 
 class IncomingEmailsPage(QWidget):
-    """Displays incoming university emails and requests threaded replies."""
+    """Display, search, preview, and reply to incoming university emails."""
 
     reply_requested = Signal(object)
 
-    def __init__(self, database, parent=None):
+    OUTER_BACKGROUND = "#0B1422"
+    PANEL_BACKGROUND = "#111F32"
+    INPUT_BACKGROUND = "#14243A"
+    BODY_BACKGROUND = "#0B1829"
+
+    BORDER_COLOR = "#263B53"
+    SELECTED_BORDER = "#3477A5"
+    SELECTED_BACKGROUND = "#1B3854"
+
+    PRIMARY_BLUE = "#1769A5"
+    PRIMARY_HOVER = "#207DBE"
+
+    TEXT_PRIMARY = "#EAF2FC"
+    TEXT_SECONDARY = "#D5E0EE"
+    TEXT_MUTED = "#8299B3"
+    ACCENT_CYAN = "#70D1FF"
+
+    def __init__(self, database=None, parent=None):
         super().__init__(parent)
+
+        from services.gmail_worker import GmailWorker
 
         self.database = database
         self.store = UniversityMessageStore(database)
-        self.messages = []
-        self.current_message = None
+        self.GmailWorker = GmailWorker
+
+        self.messages: list[dict[str, Any]] = []
+        self.current_message: dict[str, Any] | None = None
+        self.workers = []
 
         self._build_ui()
+        self._set_status(
+            "Refresh to retrieve incoming university emails from Gmail.",
+            "info",
+        )
         self.refresh()
 
-    def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(12)
+    # ---------------------------------------------------------
+    # UI HELPERS
+    # ---------------------------------------------------------
 
-        toolbar = QHBoxLayout()
-
-        heading_layout = QVBoxLayout()
-        heading_layout.setSpacing(4)
-
-        title = QLabel("Incoming Emails")
-        title.setStyleSheet(
-            "color:#EAF3FC;font-size:20px;font-weight:700;"
-        )
-
-        subtitle = QLabel(
-            "Read incoming messages and replies from universities."
-        )
-        subtitle.setStyleSheet(
-            "color:#91A6BD;font-size:12px;"
-        )
-
-        heading_layout.addWidget(title)
-        heading_layout.addWidget(subtitle)
-
-        toolbar.addLayout(heading_layout)
-        toolbar.addStretch()
-
-        refresh_button = QPushButton("Refresh")
-        refresh_button.setMinimumHeight(36)
-        refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        refresh_button.setStyleSheet(self._button_style())
-        refresh_button.clicked.connect(self.refresh)
-
-        toolbar.addWidget(refresh_button)
-        root.addLayout(toolbar)
-
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText(
-            "Search university, sender, subject, or message..."
-        )
-        self.search_input.setMinimumHeight(39)
-        self.search_input.setStyleSheet(self._input_style())
-        self.search_input.textChanged.connect(self._populate_table)
-
-        root.addWidget(self.search_input)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.setChildrenCollapsible(False)
-
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels([
-            "Received Date", "University", "Sender", "Subject"
-        ])
-
-        self.table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.table.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
-        self.table.setShowGrid(False)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(44)
-
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            3, QHeaderView.ResizeMode.Stretch
-        )
-
-        self.table.setStyleSheet("""
-            QTableWidget {
-                background:#101C2A;
-                color:#DCE8F5;
-                border:1px solid #293B50;
-                border-radius:7px;
-                selection-background-color:#214B6D;
-                selection-color:white;
-                font-size:12px;
-            }
-            QTableWidget::item {
-                padding:8px;
-                border:none;
-            }
-            QHeaderView::section {
-                background:#192B3E;
-                color:#9EB5CE;
-                padding:11px 8px;
-                border:none;
-                border-bottom:1px solid #344B63;
-                font-size:11px;
-                font-weight:700;
-            }
-        """)
-
-        self.table.itemSelectionChanged.connect(
-            self._on_selection_changed
-        )
-
-        splitter.addWidget(self.table)
-        splitter.addWidget(self._build_detail_panel())
-        splitter.setSizes([320, 300])
-
-        root.addWidget(splitter, 1)
-
-    def _build_detail_panel(self):
+    @staticmethod
+    def _panel():
         panel = QFrame()
-        panel.setObjectName("IncomingEmailDetails")
+        panel.setObjectName("IncomingPanel")
         panel.setStyleSheet("""
-            QFrame#IncomingEmailDetails {
-                background:#142234;
-                border:1px solid #293B50;
-                border-radius:8px;
+            QFrame#IncomingPanel {
+                background-color: #111F32;
+                border: 1px solid #263B53;
+                border-radius: 12px;
             }
         """)
-
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(15, 13, 15, 13)
-        layout.setSpacing(8)
-
-        heading = QLabel("MESSAGE DETAILS")
-        heading.setStyleSheet(
-            "color:#70D1FF;font-size:11px;font-weight:700;"
-        )
-        layout.addWidget(heading)
-
-        self.detail_labels = {}
-
-        for key, caption in (
-            ("sender", "From"),
-            ("recipient", "To"),
-            ("cc", "CC"),
-            ("date", "Received"),
-            ("university", "University"),
-            ("subject", "Subject"),
-        ):
-            row = QHBoxLayout()
-
-            label = QLabel(f"{caption}:")
-            label.setFixedWidth(85)
-            label.setStyleSheet(
-                "color:#91A6BD;font-size:11px;font-weight:600;"
-            )
-
-            value = QLabel("—")
-            value.setWordWrap(True)
-            value.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
-            value.setStyleSheet(
-                "color:#DCE8F5;font-size:11px;"
-            )
-
-            row.addWidget(label)
-            row.addWidget(value, 1)
-            layout.addLayout(row)
-
-            self.detail_labels[key] = value
-
-        body_heading = QLabel("MESSAGE BODY")
-        body_heading.setStyleSheet(
-            "color:#91A6BD;font-size:11px;font-weight:700;"
-        )
-        layout.addWidget(body_heading)
-
-        self.body_view = QTextEdit()
-        self.body_view.setReadOnly(True)
-        self.body_view.setPlaceholderText(
-            "Select an incoming email to read its complete content."
-        )
-        self.body_view.setMinimumHeight(110)
-        self.body_view.setStyleSheet("""
-            QTextEdit {
-                background:#0D1723;
-                color:#DCE8F5;
-                border:1px solid #293B50;
-                border-radius:6px;
-                padding:9px;
-                font-size:12px;
-            }
-        """)
-        layout.addWidget(self.body_view, 1)
-
-        actions = QHBoxLayout()
-
-        self.open_gmail_button = QPushButton(
-            "Open Gmail Conversation"
-        )
-        self.open_gmail_button.setMinimumHeight(36)
-        self.open_gmail_button.setStyleSheet(self._button_style())
-        self.open_gmail_button.setEnabled(False)
-        self.open_gmail_button.clicked.connect(
-            self.open_gmail_conversation
-        )
-
-        self.reply_button = QPushButton("Reply")
-        self.reply_button.setMinimumHeight(36)
-        self.reply_button.setStyleSheet(self._primary_button_style())
-        self.reply_button.setEnabled(False)
-        self.reply_button.clicked.connect(self._request_reply)
-
-        actions.addWidget(self.open_gmail_button)
-        actions.addStretch()
-        actions.addWidget(self.reply_button)
-
-        layout.addLayout(actions)
         return panel
 
     @staticmethod
-    def _input_style():
-        return """
-            QLineEdit {
-                background:#0D1926;
-                color:#DCE8F5;
-                border:1px solid #344B63;
-                border-radius:6px;
-                padding:8px 11px;
-                font-size:12px;
+    def _field_label(text):
+        label = QLabel(text)
+        label.setStyleSheet("""
+            QLabel {
+                color: #8299B3;
+                font-size: 9px;
+                font-weight: 800;
+                letter-spacing: 1px;
+                background: transparent;
+                border: none;
             }
-            QLineEdit:focus {
-                border:1px solid #4C9BC8;
-            }
-        """
+        """)
+        return label
 
     @staticmethod
-    def _button_style():
-        return """
-            QPushButton {
-                background:#173653;
-                color:#70D1FF;
-                border:1px solid #285B80;
-                border-radius:6px;
-                padding:8px 13px;
-                font-size:11px;
-                font-weight:700;
+    def _icon_from_painter(draw_callback, color="#A9C0D8"):
+        pixmap = QPixmap(24, 24)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(color), 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        draw_callback(painter)
+        painter.end()
+        return QIcon(pixmap)
+
+    @classmethod
+    def _refresh_icon(cls):
+        def draw(painter):
+            path = QPainterPath()
+            path.arcMoveTo(QRectF(4.0, 4.0, 16.0, 16.0), 45)
+            path.arcTo(QRectF(4.0, 4.0, 16.0, 16.0), 45, 145)
+            painter.drawPath(path)
+            painter.drawPolygon(QPolygonF([
+                QPointF(18.8, 3.5), QPointF(20.4, 9.0), QPointF(14.9, 7.5)
+            ]))
+            path2 = QPainterPath()
+            path2.arcMoveTo(QRectF(4.0, 4.0, 16.0, 16.0), 225)
+            path2.arcTo(QRectF(4.0, 4.0, 16.0, 16.0), 225, 145)
+            painter.drawPath(path2)
+            painter.drawPolygon(QPolygonF([
+                QPointF(5.2, 20.5), QPointF(3.7, 15.0), QPointF(9.2, 16.5)
+            ]))
+        return cls._icon_from_painter(draw, "#FFFFFF")
+
+    def _make_button(self, text, kind="secondary"):
+        button = QPushButton(text)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Match the Draft Emails action controls exactly.
+        button.setMinimumHeight(33)
+        if kind == "primary":
+            style = """
+                QPushButton {
+                    background-color: #1769A5; color: #FFFFFF; border: none;
+                    border-radius: 8px; padding: 8px 10px;
+                    font-size: 11px; font-weight: 700;
+                }
+                QPushButton:hover { background-color: #207DBE; }
+                QPushButton:pressed { background-color: #125685; }
+                QPushButton:disabled { background-color: #26364A; color: #71849A; }
+            """
+        elif kind == "danger":
+            style = """
+                QPushButton {
+                    background-color: #48212C; color: #FF9AA8; border: none;
+                    border-radius: 8px; padding: 8px 10px;
+                    font-size: 11px; font-weight: 700;
+                }
+                QPushButton:hover { background-color: #65303E; }
+                QPushButton:pressed { background-color: #391A23; }
+                QPushButton:disabled { background-color: #26313F; color: #71849A; }
+            """
+        else:
+            style = """
+                QPushButton {
+                    background-color: #172A40; color: #C8D7E8; border: 1px solid #30465E;
+                    border-radius: 8px; padding: 8px 10px;
+                    font-size: 11px; font-weight: 700;
+                }
+                QPushButton:hover { color: #FFFFFF; background-color: #203B57; border-color: #47708F; }
+                QPushButton:pressed { background-color: #14243A; }
+                QPushButton:disabled { background-color: #172538; color: #71859C; border-color: #263B53; }
+            """
+        button.setStyleSheet(style)
+        return button
+
+    def _build_ui(self):
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+
+        container = QFrame()
+        container.setObjectName("IncomingEmailsContainer")
+        container.setStyleSheet("""
+            QFrame#IncomingEmailsContainer {
+                background-color: #0B1422;
+                border: 1px solid #17263A;
+                border-radius: 21px;
             }
-            QPushButton:hover {
-                background:#214B6D;
-                border-color:#4385B0;
+        """)
+
+        root = QVBoxLayout(container)
+        root.setContentsMargins(11, 11, 11, 11)
+        root.setSpacing(11)
+
+        # Search, refresh, and status share one compact toolbar.
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("IncomingSearch")
+        self.search_input.setPlaceholderText(
+            "Search sender, recipient, university, subject, or message..."
+        )
+        self.search_input.setFixedHeight(50)
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setStyleSheet("""
+            QLineEdit#IncomingSearch {
+                background-color: #14243A;
+                color: #EAF2FC;
+                border: 1px solid transparent;
+                border-radius: 12px;
+                padding: 0px 12px;
+                font-size: 12px;
+                selection-background-color: #24618A;
             }
-            QPushButton:disabled {
-                color:#607187;
-                background:#192536;
-                border-color:#293B50;
+            QLineEdit#IncomingSearch:focus { border: 1px solid #3477A5; }
+            QLineEdit#IncomingSearch::placeholder { color: #8FA8C4; }
+            QLineEdit#IncomingSearch:disabled { color: #71849A; }
+        """)
+        self.search_input.textChanged.connect(self._populate_list)
+
+        self.refresh_button = QPushButton("Refresh")
+        self.refresh_button.setObjectName("IncomingRefreshButton")
+        self.refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_button.setFixedHeight(50)
+        self.refresh_button.setMinimumWidth(138)
+        self.refresh_button.setMaximumHeight(50)
+        self.refresh_button.setIcon(self._refresh_icon())
+        self.refresh_button.setIconSize(QSize(16, 16))
+        self.refresh_button.setStyleSheet("""
+            QPushButton#IncomingRefreshButton {
+                background-color: #1769A5; color: #FFFFFF; border: none;
+                border-radius: 12px; padding: 0px 13px;
+                font-size: 12px; font-weight: 700; text-align: center;
             }
-        """
+            QPushButton#IncomingRefreshButton:hover { background-color: #207DBE; }
+            QPushButton#IncomingRefreshButton:pressed { background-color: #125685; }
+            QPushButton#IncomingRefreshButton:disabled { background-color: #26364A; color: #71849A; }
+        """)
+        self.refresh_button.clicked.connect(self.refresh)
+
+        toolbar.addWidget(self.search_input, 1)
+        toolbar.addWidget(self.refresh_button)
+        root.addLayout(toolbar)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(7)
+
+        self.status_dot = QLabel("●")
+        self.status_dot.setFixedWidth(12)
+        self.status_dot.setStyleSheet(
+            "color: #91A5BD; background: transparent; border: none;"
+        )
+
+        self.status_label = QLabel("Waiting for Gmail...")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(
+            "color: #91A5BD; font-size: 11px; background: transparent; border: none;"
+        )
+
+        status_row.addWidget(self.status_dot)
+        status_row.addWidget(self.status_label, 1)
+        root.addLayout(status_row)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(7)
+        splitter.setStyleSheet("""
+            QSplitter::handle {
+                background-color: #0B1422;
+            }
+            QSplitter::handle:hover {
+                background-color: #28435E;
+            }
+        """)
+
+        # LEFT: INCOMING MESSAGE CARDS
+        list_panel = self._panel()
+        list_layout = QVBoxLayout(list_panel)
+        list_layout.setContentsMargins(12, 12, 12, 12)
+        list_layout.setSpacing(10)
+
+        list_header = QHBoxLayout()
+        list_title = QLabel("YOUR INCOMING EMAILS")
+        list_title.setStyleSheet("""
+            QLabel {
+                color: #EAF2FC;
+                font-size: 12px;
+                font-weight: 850;
+                letter-spacing: 0.5px;
+                background: transparent;
+                border: none;
+            }
+        """)
+
+        self.visible_count_label = QLabel("0 TOTAL")
+        self.visible_count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.visible_count_label.setStyleSheet("""
+            QLabel {
+                color: #70D1FF;
+                background-color: #123354;
+                border: none;
+                border-radius: 7px;
+                padding: 4px 8px;
+                font-size: 9px;
+                font-weight: 800;
+            }
+        """)
+
+        list_header.addWidget(list_title)
+        list_header.addStretch(1)
+        list_header.addWidget(self.visible_count_label)
+        list_layout.addLayout(list_header)
+
+        self.messages_list = QListWidget()
+        self.messages_list.setObjectName("IncomingCardsList")
+        self.messages_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.messages_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.messages_list.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        self.messages_list.setSpacing(0)
+        self.messages_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.messages_list.setMouseTracking(True)
+        self.messages_list.viewport().setMouseTracking(True)
+        self.messages_list.setStyleSheet("""
+            QListWidget#IncomingCardsList {
+                background-color: #111F32;
+                border: none;
+                outline: none;
+                padding: 0;
+            }
+            QListWidget#IncomingCardsList::viewport {
+                background-color: #111F32;
+                border: none;
+            }
+            QListWidget#IncomingCardsList::item {
+                background-color: #111F32;
+                border: none;
+                padding: 0;
+            }
+            QListWidget#IncomingCardsList::item:hover,
+            QListWidget#IncomingCardsList::item:selected {
+                background-color: #111F32;
+                border: none;
+            }
+        """)
+        self.messages_list.currentItemChanged.connect(
+            self._on_message_selected
+        )
+        list_layout.addWidget(self.messages_list, 1)
+
+        self.empty_label = QLabel(
+            "No incoming emails to display.\n\n"
+            "Refresh to retrieve university-related messages from Gmail."
+        )
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setStyleSheet("""
+            QLabel {
+                color: #8299B3;
+                font-size: 12px;
+                background: transparent;
+                border: none;
+                padding: 20px;
+            }
+        """)
+        self.empty_label.hide()
+        list_layout.addWidget(self.empty_label, 1)
+
+        splitter.addWidget(list_panel)
+
+        # RIGHT: EMAIL PREVIEW
+        preview_panel = self._panel()
+        preview_layout = QVBoxLayout(preview_panel)
+        preview_layout.setContentsMargins(12, 12, 12, 12)
+        preview_layout.setSpacing(10)
+
+        preview_header = QHBoxLayout()
+        preview_title = QLabel("EMAIL PREVIEW")
+        preview_title.setStyleSheet("""
+            QLabel {
+                color: #EAF2FC;
+                font-size: 13px;
+                font-weight: 800;
+                background: transparent;
+                border: none;
+            }
+        """)
+
+        self.preview_badge = QLabel("INCOMING EMAIL")
+        self.preview_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_badge.setStyleSheet("""
+            QLabel {
+                color: #65C7D9;
+                background-color: #12343D;
+                border: none;
+                border-radius: 8px;
+                padding: 4px 9px;
+                font-size: 10px;
+                font-weight: 800;
+            }
+        """)
+        preview_header.addWidget(preview_title)
+        preview_header.addStretch(1)
+        preview_header.addWidget(self.preview_badge)
+        preview_layout.addLayout(preview_header)
+
+        preview_layout.addWidget(self._field_label("FROM"))
+        self.sender_label = self._value_label("Select an email to view its sender.")
+        preview_layout.addWidget(self.sender_label)
+
+        preview_layout.addWidget(self._field_label("TO"))
+        self.recipient_label = self._value_label("—")
+        preview_layout.addWidget(self.recipient_label)
+
+        preview_layout.addWidget(self._field_label("SUBJECT"))
+        self.subject_label = self._value_label(
+            "Select an incoming email to view its subject.",
+            strong=True,
+        )
+        preview_layout.addWidget(self.subject_label)
+
+        details_row = QHBoxLayout()
+        details_column = QVBoxLayout()
+        details_column.setSpacing(5)
+        details_column.addWidget(self._field_label("RECEIVED"))
+        self.date_label = self._value_label("—")
+        details_column.addWidget(self.date_label)
+
+        university_column = QVBoxLayout()
+        university_column.setSpacing(5)
+        university_column.addWidget(self._field_label("UNIVERSITY"))
+        self.university_label = self._value_label("—")
+        university_column.addWidget(self.university_label)
+
+        details_row.addLayout(details_column, 1)
+        details_row.addLayout(university_column, 1)
+        preview_layout.addLayout(details_row)
+
+        self.cc_label = self._value_label("")
+        self.bcc_label = self._value_label("")
+        preview_layout.addWidget(self._field_label("CC"))
+        preview_layout.addWidget(self.cc_label)
+        preview_layout.addWidget(self._field_label("BCC"))
+        preview_layout.addWidget(self.bcc_label)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.HLine)
+        separator.setFixedHeight(1)
+        separator.setStyleSheet("background-color: #263B53; border: none;")
+        preview_layout.addWidget(separator)
+
+        preview_layout.addWidget(self._field_label("MESSAGE BODY"))
+
+        self.body_preview = QTextEdit()
+        self.body_preview.setObjectName("IncomingMessageBody")
+        self.body_preview.setReadOnly(True)
+        self.body_preview.setPlaceholderText(
+            "Select an incoming email to preview its contents."
+        )
+        self.body_preview.setStyleSheet("""
+            QTextEdit#IncomingMessageBody {
+                background-color: #0B1829;
+                color: #D7E3F1;
+                border: 1px solid transparent;
+                border-radius: 9px;
+                padding: 9px;
+                font-size: 11px;
+                selection-background-color: #24618A;
+            }
+        """)
+        preview_layout.addWidget(self.body_preview, 1)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(7)
+
+        self.copy_body_button = self._make_button("Copy Body")
+        self.copy_body_button.clicked.connect(self.copy_body)
+        self.copy_details_button = self._make_button("Copy Details")
+        self.copy_details_button.clicked.connect(self.copy_details)
+        self.open_gmail_button = self._make_button("Open Gmail")
+        self.open_gmail_button.clicked.connect(self.open_gmail_conversation)
+        self.reply_button = self._make_button("Reply", "primary")
+        self.reply_button.clicked.connect(self._request_reply)
+
+        for button in (
+            self.copy_body_button,
+            self.copy_details_button,
+            self.open_gmail_button,
+            self.reply_button,
+        ):
+            button.setEnabled(False)
+            action_row.addWidget(button, 1)
+
+        preview_layout.addLayout(action_row)
+        splitter.addWidget(preview_panel)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([1, 1])
+
+        root.addWidget(splitter, 1)
+        page_layout.addWidget(container)
 
     @staticmethod
-    def _primary_button_style():
-        return """
-            QPushButton {
-                background:#15533F;
-                color:#8BE0B8;
-                border:1px solid #287A5C;
-                border-radius:6px;
-                padding:8px 17px;
-                font-size:11px;
-                font-weight:700;
-            }
-            QPushButton:hover {
-                background:#1C694E;
-                border-color:#3A9B75;
-            }
-            QPushButton:disabled {
-                color:#607187;
-                background:#192536;
-                border-color:#293B50;
-            }
-        """
+    def _value_label(text, strong=False):
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        label.setStyleSheet(f"""
+            QLabel {{
+                color: {"#F1F6FF" if strong else "#D5E0EE"};
+                font-size: {"13px" if strong else "11px"};
+                font-weight: {"700" if strong else "400"};
+                background: transparent;
+                border: none;
+            }}
+        """)
+        return label
+
+    # ---------------------------------------------------------
+    # STATUS AND WORKERS
+    # ---------------------------------------------------------
+
+    def _set_status(self, message: str, state: str = "info"):
+        colors = {
+            "info": "#91A5BD",
+            "loading": "#F4BD65",
+            "success": "#65C7D9",
+            "error": "#FF788B",
+        }
+        color = colors.get(state, colors["info"])
+        self.status_label.setText(message)
+        self.status_label.setStyleSheet(
+            f"color: {color}; font-size: 11px; background: transparent; border: none;"
+        )
+        self.status_dot.setStyleSheet(
+            f"color: {color}; background: transparent; border: none;"
+        )
+
+    def _set_busy(self, busy: bool):
+        self.refresh_button.setEnabled(not busy)
+        self.search_input.setEnabled(not busy)
+        self.messages_list.setEnabled(not busy)
+
+        selected = self.current_message is not None
+        for button in (
+            self.copy_body_button,
+            self.copy_details_button,
+            self.open_gmail_button,
+        ):
+            button.setEnabled(not busy and selected)
+
+        self.reply_button.setEnabled(
+            not busy and selected and self._can_reply(self.current_message)
+        )
+
+    def _run_worker(self, operation, arguments=None):
+        if self.workers:
+            return False
+
+        try:
+            worker = self.GmailWorker(
+                operation,
+                arguments or {},
+                self,
+            )
+            worker.operation_succeeded.connect(self._on_operation_succeeded)
+            worker.operation_failed.connect(self._on_operation_failed)
+            worker.finished.connect(
+                lambda current=worker: self._release_worker(current)
+            )
+            self.workers.append(worker)
+            self._set_busy(True)
+            self._set_status("Communicating with Gmail...", "loading")
+            worker.start()
+            return True
+        except Exception as error:
+            self._set_busy(False)
+            self._set_status(
+                f"Could not start Gmail synchronization: {type(error).__name__}: {error}",
+                "error",
+            )
+            return False
+
+    def _release_worker(self, worker):
+        if worker in self.workers:
+            self.workers.remove(worker)
+        self._set_busy(bool(self.workers))
 
     def refresh(self):
-        selected_id = (
-            self.current_message.get("gmail_message_id")
-            if self.current_message else None
+        if self.workers:
+            return
+        self._run_worker(
+            "sync_university_messages",
+            {"max_results_per_query": 500},
         )
+
+    def _on_operation_succeeded(self, operation, result):
+        if operation != "sync_university_messages":
+            return
 
         try:
             self.messages = self.store.get_messages("incoming")
-            self._populate_table()
-
-            if selected_id:
-                self._restore_selection(selected_id)
-
+            self._populate_list()
+            self._set_status(
+                f"{len(self.messages)} incoming emails loaded from Gmail.",
+                "success",
+            )
         except Exception as error:
-            QMessageBox.critical(
-                self,
-                "Incoming Emails Error",
-                f"Could not load incoming emails:\n\n{error}",
+            self._set_status(
+                f"Gmail sync completed, but incoming emails could not be loaded: "
+                f"{type(error).__name__}: {error}",
+                "error",
             )
 
-    def _populate_table(self):
-        search = self.search_input.text().strip().lower()
-
-        self.table.setRowCount(0)
-        self.current_message = None
-        self._clear_details()
-
-        for message in self.messages:
-            searchable = " ".join(str(value or "") for value in (
-                message.get("sender"),
-                message.get("to_recipients"),
-                message.get("cc_recipients"),
-                message.get("bcc_recipients"),
-                message.get("subject"),
-                message.get("body"),
-                message.get("snippet"),
-                message.get("university_names"),
-            )).lower()
-
-            if search and search not in searchable:
-                continue
-
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-
-            values = (
-                self._format_date(message),
-                message.get("university_names") or "Unmatched",
-                message.get("sender") or "—",
-                message.get("subject") or "(No subject)",
+    def _on_operation_failed(self, operation, error):
+        if operation == "sync_university_messages":
+            self._set_status(
+                f"Gmail synchronization failed: {error}",
+                "error",
             )
 
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                item.setData(
-                    Qt.ItemDataRole.UserRole,
-                    message.get("gmail_message_id"),
-                )
-                self.table.setItem(row, column, item)
+    # ---------------------------------------------------------
+    # MESSAGE CARDS
+    # ---------------------------------------------------------
 
     @staticmethod
-    def _format_date(message):
-        date_header = message.get("date_header")
+    def _message_id(message):
+        return str(message.get("gmail_message_id") or "")
 
+    @staticmethod
+    def _date_value(message):
+        date_header = str(message.get("date_header") or "").strip()
         if date_header:
             try:
-                parsed = parsedate_to_datetime(str(date_header))
-                return parsed.astimezone().strftime(
-                    "%d %b %Y, %I:%M %p"
-                )
+                parsed = parsedate_to_datetime(date_header)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.astimezone().strftime("%d %b %Y, %I:%M %p")
             except (TypeError, ValueError, OverflowError):
                 pass
 
-        internal_date = message.get("internal_date")
-
-        if internal_date:
+        raw = message.get("internal_date")
+        if raw not in (None, ""):
             try:
-                timestamp = float(internal_date) / 1000
-                return datetime.fromtimestamp(
-                    timestamp, tz=timezone.utc
-                ).astimezone().strftime("%d %b %Y, %I:%M %p")
-            except (TypeError, ValueError, OverflowError, OSError):
-                return str(internal_date)
+                number = float(raw)
+                if number > 10_000_000_000:
+                    number /= 1000
+                return datetime.fromtimestamp(number).astimezone().strftime(
+                    "%d %b %Y, %I:%M %p"
+                )
+            except (TypeError, ValueError, OSError, OverflowError):
+                pass
 
-        return "—"
+        return "Date unavailable"
 
     @staticmethod
-    def _extract_email(value):
-        value = str(value or "").strip()
+    def _clean(value):
+        return str(value or "").strip()
 
-        if "<" in value and ">" in value:
-            value = value.split("<", 1)[1].split(">", 1)[0]
+    def _create_message_card(self, message):
+        card = QFrame()
+        card.setObjectName("IncomingMessageCard")
+        card.setProperty("selected", False)
 
-        value = value.strip()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(11, 9, 11, 9)
+        layout.setSpacing(5)
 
-        if "@" not in value or " " in value:
-            return ""
+        top = QHBoxLayout()
+        sender = QLabel(
+            self._clean(message.get("sender")) or "Unknown sender"
+        )
+        sender.setStyleSheet("""
+            color: #EAF2FC;
+            font-size: 11px;
+            font-weight: 750;
+            background: transparent;
+            border: none;
+        """)
+        sender.setWordWrap(False)
 
-        return value
+        date = QLabel(self._date_value(message))
+        date.setStyleSheet("""
+            color: #8299B3;
+            font-size: 9px;
+            background: transparent;
+            border: none;
+        """)
+        date.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-    def _on_selection_changed(self):
-        selected = self.table.selectionModel().selectedRows()
+        top.addWidget(sender, 1)
+        top.addWidget(date)
+        layout.addLayout(top)
 
-        if not selected:
-            self._clear_details()
-            return
+        subject = QLabel(
+            self._clean(message.get("subject")) or "(No subject)"
+        )
+        subject.setStyleSheet("""
+            color: #D5E0EE;
+            font-size: 11px;
+            font-weight: 650;
+            background: transparent;
+            border: none;
+        """)
+        subject.setWordWrap(False)
+        layout.addWidget(subject)
 
-        item = self.table.item(selected[0].row(), 0)
-        if item is None:
-            return
+        university = self._clean(message.get("university_names"))
+        snippet = self._clean(message.get("snippet"))
+        secondary = "  •  ".join(
+            value for value in (university, snippet) if value
+        )
+        summary = QLabel(secondary or "Incoming message")
+        summary.setStyleSheet("""
+            color: #8299B3;
+            font-size: 9px;
+            background: transparent;
+            border: none;
+        """)
+        summary.setWordWrap(False)
+        layout.addWidget(summary)
 
-        message_id = item.data(Qt.ItemDataRole.UserRole)
+        card.setStyleSheet("""
+            QFrame#IncomingMessageCard {
+                background-color: #14243A;
+                border: 1px solid #263B53;
+                border-radius: 8px;
+            }
+            QFrame#IncomingMessageCard[selected="true"] {
+                background-color: #1B3854;
+                border: 1px solid #3477A5;
+            }
+        """)
+        return card
 
-        try:
-            message = self.store.get_message(message_id)
-        except Exception as error:
-            QMessageBox.warning(
-                self, "Email Error", str(error)
+    def _populate_list(self, *_):
+        previous_id = self._message_id(self.current_message or {})
+        query = self.search_input.text().strip().casefold()
+
+        self.messages_list.blockSignals(True)
+        self.messages_list.clear()
+
+        restored_item = None
+        restored_message = None
+
+        for message in self.messages:
+            searchable = " ".join(
+                self._clean(message.get(key))
+                for key in (
+                    "sender",
+                    "to_recipients",
+                    "cc_recipients",
+                    "bcc_recipients",
+                    "subject",
+                    "body",
+                    "snippet",
+                    "university_names",
+                )
+            ).casefold()
+
+            if query and query not in searchable:
+                continue
+
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, message)
+            item.setSizeHint(QSize(0, 88))
+            self.messages_list.addItem(item)
+            self.messages_list.setItemWidget(
+                item,
+                self._create_message_card(message),
             )
+
+            if previous_id and self._message_id(message) == previous_id:
+                restored_item = item
+                restored_message = message
+
+        if restored_item is not None:
+            self.messages_list.setCurrentItem(restored_item)
+            self.current_message = restored_message
+        else:
+            self.current_message = None
+
+        self.messages_list.blockSignals(False)
+        self._update_card_selection()
+
+        displayed = self.messages_list.count()
+        self.visible_count_label.setText(
+            f"{displayed} DISPLAYED" if query else f"{len(self.messages)} TOTAL"
+        )
+
+        self.empty_label.setVisible(displayed == 0)
+        self.messages_list.setVisible(displayed > 0)
+
+        if not self.messages:
+            self.empty_label.setText(
+                "No incoming emails found.\n\n"
+                "Refresh to retrieve university-related messages from Gmail."
+            )
+        elif displayed == 0:
+            self.empty_label.setText(
+                "No incoming emails match your search.\n\n"
+                "Try another sender, subject, recipient, or university."
+            )
+
+        if restored_message is not None:
+            self._show_preview(restored_message)
+        else:
+            self._clear_preview()
+
+    def _update_card_selection(self):
+        current_row = self.messages_list.currentRow()
+        for row in range(self.messages_list.count()):
+            item = self.messages_list.item(row)
+            card = self.messages_list.itemWidget(item)
+            if card is not None:
+                card.setProperty("selected", row == current_row)
+                card.style().unpolish(card)
+                card.style().polish(card)
+
+    def _on_message_selected(self, current, _previous):
+        self._update_card_selection()
+        if current is None:
+            self.current_message = None
+            self._clear_preview()
             return
 
-        if message is None:
-            self._clear_details()
+        message = current.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(message, dict):
             return
 
         self.current_message = message
+        self._show_preview(message)
 
-        self.detail_labels["sender"].setText(
-            message.get("sender") or "—"
+    # ---------------------------------------------------------
+    # PREVIEW
+    # ---------------------------------------------------------
+
+    def _show_preview(self, message):
+        self.sender_label.setText(
+            self._clean(message.get("sender")) or "Unknown sender"
         )
-        self.detail_labels["recipient"].setText(
-            message.get("to_recipients") or "—"
+        self.recipient_label.setText(
+            self._clean(message.get("to_recipients")) or "—"
         )
-        self.detail_labels["cc"].setText(
-            message.get("cc_recipients") or "—"
+        self.subject_label.setText(
+            self._clean(message.get("subject")) or "(No subject)"
         )
-        self.detail_labels["date"].setText(
-            self._format_date(message)
+        self.date_label.setText(self._date_value(message))
+        self.university_label.setText(
+            self._clean(message.get("university_names")) or "Unmatched"
         )
-        self.detail_labels["university"].setText(
-            message.get("university_names") or "Unmatched"
-        )
-        self.detail_labels["subject"].setText(
-            message.get("subject") or "(No subject)"
-        )
-
-        self.body_view.setPlainText(
-            message.get("body")
-            or message.get("snippet")
-            or "No message body was stored."
+        self.cc_label.setText(self._clean(message.get("cc_recipients")) or "—")
+        self.bcc_label.setText(self._clean(message.get("bcc_recipients")) or "—")
+        self.body_preview.setPlainText(
+            self._clean(message.get("body"))
+            or self._clean(message.get("snippet"))
+            or "(This message has no readable plain-text body.)"
         )
 
-        thread_id = message.get("gmail_thread_id")
-        sender = self._extract_email(message.get("sender"))
+        self.copy_body_button.setEnabled(True)
+        self.copy_details_button.setEnabled(True)
+        self.open_gmail_button.setEnabled(
+            bool(message.get("gmail_thread_id"))
+        )
+        self.reply_button.setEnabled(self._can_reply(message) and not self.workers)
 
-        self.open_gmail_button.setEnabled(bool(thread_id))
-        self.reply_button.setEnabled(bool(thread_id and sender))
+    def _clear_preview(self):
+        self.sender_label.setText("Select an email to view its sender.")
+        self.recipient_label.setText("—")
+        self.subject_label.setText("Select an incoming email to view its subject.")
+        self.date_label.setText("—")
+        self.university_label.setText("—")
+        self.cc_label.setText("—")
+        self.bcc_label.setText("—")
+        self.body_preview.clear()
 
-    def _clear_details(self):
-        for label in getattr(self, "detail_labels", {}).values():
-            label.setText("—")
+        for button in (
+            self.copy_body_button,
+            self.copy_details_button,
+            self.open_gmail_button,
+            self.reply_button,
+        ):
+            button.setEnabled(False)
 
-        if hasattr(self, "body_view"):
-            self.body_view.clear()
+    # ---------------------------------------------------------
+    # ACTIONS
+    # ---------------------------------------------------------
 
-        if hasattr(self, "open_gmail_button"):
-            self.open_gmail_button.setEnabled(False)
+    @staticmethod
+    def _extract_email_address(value):
+        text = str(value or "").strip()
+        if "<" in text and ">" in text:
+            return text.rsplit("<", 1)[-1].split(">", 1)[0].strip()
+        if "@" in text and " " not in text:
+            return text
+        return ""
 
-        if hasattr(self, "reply_button"):
-            self.reply_button.setEnabled(False)
+    def _can_reply(self, message):
+        if not isinstance(message, dict):
+            return False
+        return bool(
+            message.get("gmail_thread_id")
+            and self._extract_email_address(message.get("sender"))
+        )
 
-    def _restore_selection(self, message_id):
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if (
-                item is not None
-                and item.data(Qt.ItemDataRole.UserRole) == message_id
-            ):
-                self.table.selectRow(row)
-                self.table.scrollToItem(item)
-                break
+    def _request_reply(self):
+        message = self.current_message
 
-    def open_gmail_conversation(self):
-        if not self.current_message:
+        if not self._can_reply(message):
+            self._set_status(
+                "Reply is unavailable because the original Gmail thread "
+                "or sender address is missing.",
+                "error",
+            )
             return
 
-        thread_id = self.current_message.get("gmail_thread_id")
+        dialog = ReplyComposerDialog(
+            original_message=dict(message),
+            database=self.database,
+            parent=self,
+        )
+
+        dialog.draft_created.connect(self._on_reply_draft_created)
+        dialog.exec()
+
+    def open_gmail_conversation(self):
+        message = self.current_message
+        if not message:
+            return
+
+        thread_id = self._clean(message.get("gmail_thread_id"))
         if not thread_id:
+            self._set_status(
+                "This email does not have a Gmail thread ID.",
+                "error",
+            )
             return
 
         url = QUrl(
             f"https://mail.google.com/mail/u/0/#all/{thread_id}"
         )
-
         if not QDesktopServices.openUrl(url):
-            QMessageBox.warning(
-                self,
-                "Gmail",
-                "Could not open the Gmail conversation.",
+            self._set_status(
+                "Could not open the Gmail conversation in your browser.",
+                "error",
             )
 
-    def _request_reply(self):
+    def copy_body(self):
         if not self.current_message:
             return
-
-        sender = self._extract_email(
-            self.current_message.get("sender")
+        QApplication.clipboard().setText(
+            self._clean(self.current_message.get("body"))
+            or self._clean(self.current_message.get("snippet"))
         )
+        self._set_status("Email body copied to clipboard.", "success")
 
-        if not sender or not self.current_message.get(
-            "gmail_thread_id"
-        ):
-            QMessageBox.warning(
-                self,
-                "Reply Unavailable",
-                "The sender address or Gmail thread ID is missing.",
-            )
+    def copy_details(self):
+        message = self.current_message
+        if not message:
             return
 
-        self.reply_requested.emit(dict(self.current_message))
+        details = (
+            f"From: {self._clean(message.get('sender'))}\n"
+            f"To: {self._clean(message.get('to_recipients'))}\n"
+            f"CC: {self._clean(message.get('cc_recipients'))}\n"
+            f"BCC: {self._clean(message.get('bcc_recipients'))}\n"
+            f"Received: {self._date_value(message)}\n"
+            f"University: {self._clean(message.get('university_names'))}\n"
+            f"Subject: {self._clean(message.get('subject'))}\n"
+            f"Gmail Message ID: {self._clean(message.get('gmail_message_id'))}\n"
+            f"Gmail Thread ID: {self._clean(message.get('gmail_thread_id'))}\n\n"
+            f"{self._clean(message.get('body'))}"
+        )
+        QApplication.clipboard().setText(details)
+        self._set_status("Email details copied to clipboard.", "success")
+
+    def _on_reply_draft_created(self, draft):
+        draft_id = draft.get("id", "unknown")
+
+        self._set_status(
+            f"Reply saved successfully in Gmail Drafts. Draft ID: {draft_id}",
+            "success",
+        )

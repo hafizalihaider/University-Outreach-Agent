@@ -779,6 +779,7 @@ class GmailClient:
         cc="",
         bcc="",
         thread_id=None,
+        headers=None,
     ):
         if not to or not to.strip():
             raise ValueError("A recipient email address is required.")
@@ -793,6 +794,40 @@ class GmailClient:
             message["Bcc"] = bcc.strip()
 
         message["Subject"] = subject or ""
+
+        # Only permit the RFC headers required for threading a reply.
+        allowed_reply_headers = {
+            "in-reply-to",
+            "references",
+        }
+
+        if headers is not None:
+            if not isinstance(headers, dict):
+                raise TypeError("headers must be a dictionary.")
+
+            for name, value in headers.items():
+                normalized_name = str(name).strip().casefold()
+                header_value = str(value or "").strip()
+
+                if normalized_name not in allowed_reply_headers:
+                    continue
+
+                if not header_value:
+                    continue
+
+                if "\r" in header_value or "\n" in header_value:
+                    raise ValueError(
+                        f"Invalid newline in email header: {name}"
+                    )
+
+                canonical_name = (
+                    "In-Reply-To"
+                    if normalized_name == "in-reply-to"
+                    else "References"
+                )
+
+                message[canonical_name] = header_value
+
         message.set_content(body or "")
 
         raw = base64.urlsafe_b64encode(
@@ -827,7 +862,6 @@ class GmailClient:
                 f"Could not create Gmail draft: "
                 f"{type(error).__name__}: {error}"
             ) from error
-
     # -----------------------------------------------------
     # DELETE DRAFT
     # -----------------------------------------------------

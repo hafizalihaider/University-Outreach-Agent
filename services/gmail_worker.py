@@ -105,6 +105,7 @@ class GmailWorker(QThread):
             "cc",
             "bcc",
             "thread_id",
+            "headers",
         }
 
         self._validate_arguments(allowed)
@@ -125,6 +126,7 @@ class GmailWorker(QThread):
             cc=self.arguments.get("cc", ""),
             bcc=self.arguments.get("bcc", ""),
             thread_id=self.arguments.get("thread_id"),
+            headers=self.arguments.get("headers"),
         )
 
     def _delete_draft(self, client):

@@ -24,6 +24,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QDesktopServices
 )
 from PySide6.QtWidgets import (
     QWidget,
