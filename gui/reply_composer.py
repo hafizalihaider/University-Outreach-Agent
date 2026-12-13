@@ -1,6 +1,4 @@
-
-"""In-app reply composer for university-related Gmail messages."""
-
+"""Thread-aware, draft-only reply workflow for University Outreach Agent."""
 from __future__ import annotations
 
 from email.utils import parseaddr
@@ -8,1207 +6,574 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QDialog,
-    QFrame,
-    QLabel,
-    QPushButton,
-    QComboBox,
-    QLineEdit,
-    QTextEdit,
-    QVBoxLayout,
-    QHBoxLayout,
+    QDialog, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QLineEdit, QPlainTextEdit, QComboBox, QProgressBar, QSizePolicy,
 )
 
-from services.gmail_worker import GmailWorker
+from services.gmail_client import GmailClient
 from services.ollama_client import OllamaClient
+from services.university_message_store import UniversityMessageStore
 
 
-BACKGROUND = "#0B1422"
-PANEL = "#111F32"
-INPUT = "#14243A"
-BORDER = "#263B53"
-TEXT = "#EAF2FC"
-MUTED = "#91A5BD"
-BLUE = "#1769A5"
+STYLE = """
+QDialog { background: #0B1422; color: #EAF2FC; }
+QFrame#Panel { background: #111F32; border: 1px solid #263B53; border-radius: 10px; }
+QFrame#TitleBar { background: #101D2E; border: none; border-top-left-radius: 10px; border-top-right-radius: 10px; }
+QLabel { color: #DCE7F5; background: transparent; }
+QLabel#Brand { color: #8299B3; font-size: 9px; font-weight: 800; letter-spacing: 1px; }
+QLabel#WindowTitle { color: #F1F6FF; font-size: 11px; font-weight: 800; }
+QLabel#Muted { color: #91A8C2; font-size: 10px; }
+QLabel#Field { color: #8299B3; font-size: 9px; font-weight: 800; letter-spacing: .6px; }
+QLineEdit, QPlainTextEdit, QComboBox { background: #14243A; color: #EAF2FC; border: 1px solid #29415D; border-radius: 7px; padding: 8px; selection-background-color: #23618B; }
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border: 1px solid #45B9F2; }
+QPushButton { background: #172A40; color: #C8D7E8; border: 1px solid #30465E; border-radius: 7px; padding: 8px 13px; font-size: 11px; font-weight: 700; }
+QPushButton:hover { background: #203B57; border-color: #47708F; color: #FFFFFF; }
+QPushButton:disabled { background: #172538; color: #71859C; border-color: #263B53; }
+QPushButton#Primary { background: #1769A5; color: #FFFFFF; border: 1px solid #2B83C0; }
+QPushButton#Primary:hover { background: #207DBE; }
+QPushButton#Enhance { background: #343052; color: #DDD6FE; border: 1px solid #514878; padding: 5px 10px; font-size: 10px; }
+QPushButton#Enhance:hover { background: #443D68; border-color: #8B7BC4; }
+QPushButton#Close { background: transparent; border: none; color: #9CB0C6; font-size: 18px; padding: 0; }
+QPushButton#Close:hover { background: #A83245; color: white; }
+QProgressBar { background: #14243A; border: 1px solid #29415D; border-radius: 4px; height: 6px; }
+QProgressBar::chunk { background: #45B9F2; border-radius: 4px; }
+"""
 
 
-def _header_value(headers: Any, name: str) -> str:
-    """Retrieve an email header without depending on key casing."""
+def _header(headers: dict[str, Any], name: str) -> str:
     if not isinstance(headers, dict):
         return ""
-
-    target = name.casefold()
-
     for key, value in headers.items():
-        if str(key).casefold() == target:
-            if isinstance(value, (list, tuple)):
-                return " ".join(str(item) for item in value if item)
+        if str(key).lower() == name.lower():
             return str(value or "").strip()
-
     return ""
 
 
 def _reply_subject(subject: str) -> str:
-    subject = str(subject or "").strip()
-
-    if not subject:
-        return "Re:"
-
-    if subject.casefold().startswith("re:"):
-        return subject
-
-    return f"Re: {subject}"
+    value = str(subject or "").strip()
+    return value if value.lower().startswith("re:") else (f"Re: {value}" if value else "Re:")
 
 
-def _email_address(sender: str) -> str:
-    return parseaddr(str(sender or ""))[1].strip()
-
-
-def _build_reply_headers(headers: Any) -> dict[str, str]:
-    """Build RFC reply headers from the original message."""
-    message_id = _header_value(headers, "Message-ID")
-    original_references = _header_value(headers, "References")
-
-    if not message_id:
-        return {}
-
-    # Avoid adding the original Message-ID twice.
-    references = [
-        item for item in original_references.split()
-        if item
-    ]
-
-    if message_id not in references:
-        references.append(message_id)
-
-    return {
-        "In-Reply-To": message_id,
-        "References": " ".join(references),
-    }
-
-
-class ModelDiscoveryWorker(QThread):
-    completed = Signal(list)
-    failed = Signal(str)
-
-    def run(self):
-        try:
-            client = OllamaClient()
-            models = client.get_available_generation_models()
-            self.completed.emit(models or [])
-        except Exception as error:
-            self.failed.emit(str(error))
-
-
-class ReplyGenerationWorker(QThread):
-    completed = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        instructions: str,
-        model_name: str,
-        parent=None,
-    ):
+class AppDialog(QDialog):
+    """Small frameless application-styled dialog shell."""
+    def __init__(self, title: str, parent=None, width=560):
         super().__init__(parent)
-        self.instructions = instructions
-        self.model_name = model_name
-
-    def run(self):
-        try:
-            client = OllamaClient(model=self.model_name)
-
-            # Ensure the selected local model is available before generation.
-            client.ensure_model_loaded()
-
-            result = client.write_email(self.instructions)
-
-            if not isinstance(result, dict):
-                raise RuntimeError(
-                    "Ollama returned an invalid response."
-                )
-
-            body = str(result.get("body") or "").strip()
-
-            if not body:
-                raise RuntimeError(
-                    "Ollama returned an empty reply body."
-                )
-
-            self.completed.emit({
-                "subject": str(result.get("subject") or "").strip(),
-                "body": body,
-            })
-
-        except Exception as error:
-            self.failed.emit(str(error))
-
-
-class ReplyConfirmationDialog(QDialog):
-    """Application-styled confirmation before sending a reply."""
-
-    def __init__(self, recipient: str, subject: str, parent=None):
-        super().__init__(parent)
-
-        self.setWindowTitle("Confirm Reply")
+        self.setWindowTitle(title)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setModal(True)
-        self.setFixedWidth(440)
+        self.setFixedWidth(width)
+        self.setStyleSheet(STYLE + "QDialog { border: 1px solid #29415D; border-radius: 11px; }")
+        self._drag_offset = None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        title_bar = QFrame()
+        title_bar.setObjectName("TitleBar")
+        title_row = QHBoxLayout(title_bar)
+        title_row.setContentsMargins(17, 10, 10, 10)
+        brand = QLabel("UNIVERSITY OUTREACH AGENT")
+        brand.setObjectName("Brand")
+        caption = QLabel(title.upper())
+        caption.setObjectName("WindowTitle")
+        close = QPushButton("×")
+        close.setObjectName("Close")
+        close.setFixedSize(28, 26)
+        close.clicked.connect(self.reject)
+        title_row.addWidget(brand)
+        title_row.addStretch(1)
+        title_row.addWidget(caption)
+        title_row.addSpacing(8)
+        title_row.addWidget(close)
+        outer.addWidget(title_bar)
+        self.content = QFrame()
+        self.content.setStyleSheet("QFrame { background: transparent; border: none; }")
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(20, 18, 20, 18)
+        self.content_layout.setSpacing(10)
+        outer.addWidget(self.content, 1)
+        self._title_bar = title_bar
 
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {BACKGROUND};
-                color: {TEXT};
-            }}
-            QLabel {{
-                color: {TEXT};
-                background: transparent;
-            }}
-        """)
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._title_bar.geometry().contains(event.position().toPoint()):
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(12)
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
 
-        title = QLabel("SEND REPLY?")
-        title.setStyleSheet(
-            "font-size: 15px; font-weight: 850; color: #EAF2FC;"
-        )
-        layout.addWidget(title)
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
-        message = QLabel(
-            "You are about to send this reply from your connected Gmail "
-            "account. This action cannot be automatically undone."
-        )
-        message.setWordWrap(True)
-        message.setStyleSheet(
-            f"font-size: 11px; color: {MUTED};"
-        )
-        layout.addWidget(message)
 
-        details = QFrame()
-        details.setStyleSheet(f"""
-            QFrame {{
-                background-color: {PANEL};
-                border: 1px solid {BORDER};
-                border-radius: 8px;
-            }}
-        """)
-
-        details_layout = QVBoxLayout(details)
-        details_layout.setContentsMargins(12, 10, 12, 10)
-        details_layout.setSpacing(6)
-
-        recipient_label = QLabel(f"Recipient: {recipient}")
-        recipient_label.setWordWrap(True)
-        recipient_label.setStyleSheet("font-size: 10px;")
-        details_layout.addWidget(recipient_label)
-
-        subject_label = QLabel(f"Subject: {subject}")
-        subject_label.setWordWrap(True)
-        subject_label.setStyleSheet(
-            "font-size: 10px; font-weight: 700;"
-        )
-        details_layout.addWidget(subject_label)
-
-        layout.addWidget(details)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-
+class ReplyMethodSelectionDialog(AppDialog):
+    def __init__(self, parent=None):
+        super().__init__("Choose Reply Method", parent, 500)
+        self.selected_method = None
+        root = self.content_layout
+        heading = QLabel("How would you like to reply?")
+        heading.setStyleSheet("font-size: 18px; font-weight: 800; color: #F1F6FF;")
+        note = QLabel("Choose a starting point. You can review and edit the reply before saving.")
+        note.setObjectName("Muted")
+        note.setWordWrap(True)
+        root.addWidget(heading)
+        root.addWidget(note)
+        options = [
+            ("template", "Use an Email Template", "Start with one of your saved templates."),
+            ("ai", "Write with AI", "Generate a reply using the original conversation."),
+            ("manual", "Write Myself", "Compose a reply from a blank editor."),
+        ]
+        for method, title, description in options:
+            card = QPushButton()
+            card.setMinimumHeight(66)
+            card.setStyleSheet("text-align:left; padding:10px 13px; font-size:12px;")
+            card.setText(f"{title}\n{description}")
+            card.clicked.connect(lambda checked=False, value=method: self._choose(value))
+            root.addWidget(card)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
-        self._style_button(cancel)
-        buttons.addWidget(cancel)
+        footer.addWidget(cancel)
+        root.addLayout(footer)
 
-        send = QPushButton("Send Reply")
-        send.clicked.connect(self.accept)
-        self._style_button(send, primary=True)
-        buttons.addWidget(send)
-
-        layout.addLayout(buttons)
-
-    @staticmethod
-    def _style_button(button, primary=False):
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setMinimumHeight(36)
-
-        if primary:
-            button.setStyleSheet("""
-                QPushButton {
-                    background-color: #1769A5;
-                    color: white;
-                    border: none;
-                    border-radius: 8px;
-                    padding: 8px 15px;
-                    font-size: 10px;
-                    font-weight: 750;
-                }
-                QPushButton:hover { background-color: #207DBE; }
-            """)
-        else:
-            button.setStyleSheet("""
-                QPushButton {
-                    background-color: #172A40;
-                    color: #C8D7E8;
-                    border: 1px solid #30465E;
-                    border-radius: 8px;
-                    padding: 8px 15px;
-                    font-size: 10px;
-                    font-weight: 700;
-                }
-                QPushButton:hover { background-color: #203B57; }
-            """)
+    def _choose(self, method):
+        self.selected_method = method
+        self.accept()
 
 
-class ReplyComposerDialog(QDialog):
-    """Compose, save, or send a reply in the original Gmail thread."""
+class AIReviewDialog(AppDialog):
+    """Explicitly asks before replacing the text with an AI result."""
+    def __init__(self, original: str, revised: str, title="Review AI Enhancement", parent=None):
+        super().__init__(title, parent, 720)
+        self.setMinimumHeight(500)
+        root = self.content_layout
+        heading = QLabel("Review the suggested changes")
+        heading.setStyleSheet("font-size:16px; font-weight:800; color:#F1F6FF;")
+        note = QLabel("The original text remains unchanged unless you choose Use Enhanced Version.")
+        note.setObjectName("Muted")
+        note.setWordWrap(True)
+        root.addWidget(heading)
+        root.addWidget(note)
+        columns = QHBoxLayout()
+        self.original_view = QPlainTextEdit()
+        self.original_view.setReadOnly(True)
+        self.original_view.setPlainText(original)
+        self.revised_view = QPlainTextEdit()
+        self.revised_view.setReadOnly(True)
+        self.revised_view.setPlainText(revised)
+        for label_text, editor, color in (("CURRENT TEXT", self.original_view, "#8299B3"), ("AI SUGGESTION", self.revised_view, "#B9A8FF")):
+            column = QVBoxLayout()
+            label = QLabel(label_text)
+            label.setObjectName("Field")
+            label.setStyleSheet(f"color:{color};")
+            column.addWidget(label)
+            column.addWidget(editor, 1)
+            columns.addLayout(column, 1)
+        root.addLayout(columns, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        reject = QPushButton("Keep Original")
+        accept = QPushButton("Use Enhanced Version")
+        accept.setObjectName("Primary")
+        reject.clicked.connect(self.reject)
+        accept.clicked.connect(self.accept)
+        buttons.addWidget(reject)
+        buttons.addWidget(accept)
+        root.addLayout(buttons)
 
-    draft_created = Signal(dict)
-    reply_sent = Signal(dict)
 
-    def __init__(
-        self,
-        original_message: dict,
-        database=None,
-        parent=None,
-    ):
+class AppNotification(AppDialog):
+    def __init__(self, title, message, error=False, parent=None):
+        super().__init__(title, parent, 430)
+        heading = QLabel(title)
+        heading.setStyleSheet(f"font-size:15px; font-weight:800; color:{'#FF8999' if error else '#63D7A7'};")
+        body = QLabel(message)
+        body.setWordWrap(True)
+        body.setObjectName("Muted")
+        self.content_layout.addWidget(heading)
+        self.content_layout.addWidget(body)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        ok = QPushButton("OK")
+        ok.setObjectName("Primary")
+        ok.clicked.connect(self.accept)
+        row.addWidget(ok)
+        self.content_layout.addLayout(row)
+
+
+class _ModelWorker(QThread):
+    completed = Signal(list)
+    failed = Signal(str)
+    def run(self):
+        try:
+            self.completed.emit(OllamaClient().get_available_generation_models())
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class _AIWorker(QThread):
+    completed = Signal(dict)
+    failed = Signal(str)
+    def __init__(self, model, mode, instructions="", subject="", body="", parent=None):
         super().__init__(parent)
+        self.model, self.mode = model, mode
+        self.instructions, self.subject, self.body = instructions, subject, body
+    def run(self):
+        try:
+            client = OllamaClient(model=self.model)
+            client.ensure_model_loaded()
+            if self.mode == "enhance":
+                result = client.improve_email(self.subject or "Reply", self.body)
+            else:
+                result = client.write_email(self.instructions)
+            self.completed.emit(result)
+        except Exception as error:
+            self.failed.emit(str(error))
 
+
+class _SaveWorker(QThread):
+    completed = Signal(dict)
+    failed = Signal(str)
+    def __init__(self, arguments, parent=None):
+        super().__init__(parent)
+        self.arguments = arguments
+    def run(self):
+        try:
+            self.completed.emit(GmailClient().create_reply_draft(**self.arguments))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class ReplyComposerDialog(AppDialog):
+    draft_created = Signal(dict)
+
+    def __init__(self, original_message, database, method="manual", parent=None):
+        super().__init__("Compose Reply", parent, 760)
+        self.setMinimumHeight(650)
+        self.resize(760, 700)
         self.original_message = dict(original_message or {})
         self.database = database
-
-        self.ai_worker = None
-        self.model_worker = None
-        self.gmail_worker = None
-
-        self._gmail_pending_action = None
-        self._created_draft = None
-        self._send_requested = False
-        self._closing_when_idle = False
-
-        self.recipient = _email_address(
-            self.original_message.get("sender", "")
-        )
-
-        self.thread_id = str(
-            self.original_message.get("gmail_thread_id") or ""
-        ).strip()
-
-        self.original_subject = str(
-            self.original_message.get("subject") or ""
-        ).strip()
-
-        self.reply_headers = _build_reply_headers(
-            self.original_message.get("headers")
-        )
-
+        self.method = method if method in {"template", "ai", "manual"} else "manual"
+        self.templates = []
+        self.thread_messages = []
+        self.workers = []
+        self.busy = False
+        self.pending_ai_body = None
+        self.pending_ai_result = None
         self._build_ui()
         self._load_templates()
-        self._refresh_models()
+        self._load_thread_context()
+        self._discover_models()
+        self._apply_method()
 
-    # ---------------------------------------------------------
-    # UI
-    # ---------------------------------------------------------
+    @staticmethod
+    def _field(text):
+        label = QLabel(text)
+        label.setObjectName("Field")
+        return label
 
     def _build_ui(self):
-        self.setWindowTitle("Reply to University Email")
-        self.setMinimumSize(760, 700)
-        self.resize(860, 790)
-        self.setModal(True)
-
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {BACKGROUND};
-                color: {TEXT};
-            }}
-            QLabel {{
-                color: {TEXT};
-                background: transparent;
-            }}
-            QLineEdit, QTextEdit, QComboBox {{
-                background-color: {INPUT};
-                color: {TEXT};
-                border: 1px solid {BORDER};
-                border-radius: 8px;
-                padding: 9px;
-                selection-background-color: #24618A;
-                font-size: 11px;
-            }}
-            QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{
-                border: 1px solid #3477A5;
-            }}
-            QComboBox QAbstractItemView {{
-                background-color: {PANEL};
-                color: {TEXT};
-                selection-background-color: #1B3854;
-                border: 1px solid {BORDER};
-            }}
-        """)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(11)
-
-        heading = QLabel("REPLY COMPOSER")
-        heading.setStyleSheet(
-            "font-size: 16px; font-weight: 850; color: #EAF2FC;"
-        )
+        root = self.content_layout
+        heading = QLabel("Prepare your response")
+        heading.setStyleSheet("font-size:16px; font-weight:800; color:#F1F6FF;")
+        sub = QLabel("Your reply will be saved in the original Gmail conversation. It will not be sent.")
+        sub.setObjectName("Muted")
+        sub.setWordWrap(True)
         root.addWidget(heading)
+        root.addWidget(sub)
 
-        subtitle = QLabel(
-            "Compose a response to the selected university email. "
-            "Saving creates a Gmail draft; sending requires confirmation."
-        )
-        subtitle.setWordWrap(True)
-        subtitle.setStyleSheet(
-            f"font-size: 10px; color: {MUTED};"
-        )
-        root.addWidget(subtitle)
-
-        # Original email context.
         original_panel = QFrame()
-        original_panel.setStyleSheet(f"""
-            QFrame {{
-                background-color: {PANEL};
-                border: 1px solid {BORDER};
-                border-radius: 10px;
-            }}
-        """)
-
+        original_panel.setObjectName("Panel")
         original_layout = QVBoxLayout(original_panel)
-        original_layout.setContentsMargins(13, 11, 13, 11)
+        original_layout.setContentsMargins(12, 10, 12, 10)
         original_layout.setSpacing(5)
-
-        original_heading = QLabel("ORIGINAL EMAIL")
-        original_heading.setStyleSheet(
-            "font-size: 9px; font-weight: 850; color: #70D1FF;"
-        )
-        original_layout.addWidget(original_heading)
-
-        sender = str(
-            self.original_message.get("sender") or "Unknown sender"
-        )
-
-        body = (
-            self.original_message.get("body")
-            or self.original_message.get("snippet")
-            or "(No readable message body.)"
-        )
-
-        sender_label = QLabel(f"From: {sender}")
-        sender_label.setWordWrap(True)
-        sender_label.setStyleSheet(
-            "font-size: 10px; color: #D5E0EE;"
-        )
-        original_layout.addWidget(sender_label)
-
-        subject_label = QLabel(
-            f"Subject: {self.original_subject or '(No subject)'}"
-        )
-        subject_label.setWordWrap(True)
-        subject_label.setStyleSheet(
-            "font-size: 10px; font-weight: 700;"
-        )
-        original_layout.addWidget(subject_label)
-
-        self.original_body = QTextEdit()
-        self.original_body.setReadOnly(True)
-        self.original_body.setPlainText(str(body))
-        self.original_body.setMaximumHeight(115)
-        self.original_body.setStyleSheet("""
-            QTextEdit {
-                background-color: #0B1829;
-                border: 1px solid #263B53;
-                border-radius: 7px;
-                color: #BFCFE0;
-                font-size: 10px;
-                padding: 7px;
-            }
-        """)
-        original_layout.addWidget(self.original_body)
-
+        sender = str(self.original_message.get("sender") or "Unknown sender")
+        original_layout.addWidget(self._field(f"ORIGINAL MESSAGE  ·  {sender}"))
+        original_subject = QLabel(str(self.original_message.get("subject") or "(No subject)"))
+        original_subject.setStyleSheet("font-weight:700;")
+        original_layout.addWidget(original_subject)
+        self.context_view = QPlainTextEdit()
+        self.context_view.setReadOnly(True)
+        self.context_view.setMaximumHeight(92)
+        self.context_view.setPlainText(str(self.original_message.get("body") or self.original_message.get("snippet") or "No readable message body was stored."))
+        original_layout.addWidget(self.context_view)
         root.addWidget(original_panel)
 
-        self._add_field_label(root, "TO")
+        editor_panel = QFrame()
+        editor_panel.setObjectName("Panel")
+        editor_layout = QVBoxLayout(editor_panel)
+        editor_layout.setContentsMargins(13, 12, 13, 12)
+        editor_layout.setSpacing(7)
+        editor_layout.addWidget(self._field("TO"))
+        self.to_input = QLineEdit(parseaddr(str(self.original_message.get("sender") or ""))[1])
+        self.to_input.setReadOnly(True)
+        editor_layout.addWidget(self.to_input)
+        editor_layout.addWidget(self._field("SUBJECT"))
+        self.subject_input = QLineEdit(_reply_subject(self.original_message.get("subject", "")))
+        editor_layout.addWidget(self.subject_input)
 
-        self.recipient_input = QLineEdit()
-        self.recipient_input.setReadOnly(True)
-        self.recipient_input.setText(self.recipient)
-        root.addWidget(self.recipient_input)
-
-        self._add_field_label(root, "SUBJECT")
-
-        self.subject_input = QLineEdit()
-        self.subject_input.setText(
-            _reply_subject(self.original_subject)
-        )
-        root.addWidget(self.subject_input)
-
-        # Composition method.
-        self._add_field_label(root, "COMPOSITION METHOD")
-
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(8)
-
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Write Myself", "manual")
-        self.mode_combo.addItem("Use Saved Template", "template")
-        self.mode_combo.addItem("Write with AI", "ai")
-        self.mode_combo.currentIndexChanged.connect(
-            self._on_mode_changed
-        )
-        mode_row.addWidget(self.mode_combo, 1)
-
+        self.template_label = self._field("SAVED TEMPLATE")
         self.template_combo = QComboBox()
-        self.template_combo.setMinimumWidth(190)
-        self.template_combo.addItem(
-            "Choose a saved template...",
-            None,
-        )
-        self.template_combo.currentIndexChanged.connect(
-            self._on_template_selected
-        )
-        mode_row.addWidget(self.template_combo, 1)
-
-        root.addLayout(mode_row)
-
-        # AI panel.
-        self.ai_panel = QFrame()
-        self.ai_panel.setStyleSheet(f"""
-            QFrame {{
-                background-color: {PANEL};
-                border: 1px solid {BORDER};
-                border-radius: 9px;
-            }}
-        """)
-
-        ai_layout = QVBoxLayout(self.ai_panel)
-        ai_layout.setContentsMargins(11, 9, 11, 9)
-        ai_layout.setSpacing(7)
+        self.template_combo.currentIndexChanged.connect(self._template_selected)
+        editor_layout.addWidget(self.template_label)
+        editor_layout.addWidget(self.template_combo)
 
         model_row = QHBoxLayout()
-
-        model_label = QLabel("OLLAMA MODEL")
-        model_label.setStyleSheet(
-            "font-size: 9px; font-weight: 800; color: #91A5BD;"
-        )
-        model_row.addWidget(model_label)
-
+        self.model_label = self._field("AI MODEL")
         self.model_combo = QComboBox()
         self.model_combo.setMinimumWidth(180)
+        self.model_combo.addItem("qwen3.5:0.8b")
+        self.model_combo.setCurrentText("qwen3.5:0.8b")
+        self.refresh_models_button = QPushButton("↻")
+        self.refresh_models_button.setFixedWidth(34)
+        self.refresh_models_button.setToolTip("Refresh installed Ollama models")
+        self.refresh_models_button.clicked.connect(self._discover_models)
+        model_row.addWidget(self.model_label)
         model_row.addWidget(self.model_combo, 1)
-
-        self.refresh_models_button = QPushButton("Refresh Models")
-        self.refresh_models_button.clicked.connect(
-            self._refresh_models
-        )
-        self._style_button(self.refresh_models_button)
         model_row.addWidget(self.refresh_models_button)
+        editor_layout.addLayout(model_row)
 
-        ai_layout.addLayout(model_row)
+        body_toolbar = QHBoxLayout()
+        body_toolbar.addWidget(self._field("MESSAGE"))
+        body_toolbar.addStretch(1)
+        self.enhance_button = QPushButton("✧ Enhance")
+        self.enhance_button.setObjectName("Enhance")
+        self.enhance_button.setToolTip("Correct grammar and improve clarity without changing meaning")
+        self.enhance_button.clicked.connect(self._enhance)
+        body_toolbar.addWidget(self.enhance_button)
+        editor_layout.addLayout(body_toolbar)
+        self.body_input = QPlainTextEdit()
+        self.body_input.setPlaceholderText("Write your reply here...")
+        self.body_input.setMinimumHeight(165)
+        editor_layout.addWidget(self.body_input, 1)
+        root.addWidget(editor_panel, 1)
 
-        self.ai_instructions = QLineEdit()
-        self.ai_instructions.setPlaceholderText(
-            "Instructions: Thank them, ask about application deadlines..."
-        )
-        ai_layout.addWidget(self.ai_instructions)
+        self.generate_button = QPushButton("✧ Generate Reply")
+        self.generate_button.setObjectName("Primary")
+        self.generate_button.clicked.connect(self._generate_reply)
+        root.addWidget(self.generate_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self.generate_button = QPushButton("Generate Reply with AI")
-        self.generate_button.clicked.connect(
-            self._generate_reply
-        )
-        self._style_button(self.generate_button, primary=True)
-        ai_layout.addWidget(self.generate_button)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        self.status = QLabel("Ready.")
+        self.status.setObjectName("Muted")
+        self.status.setWordWrap(True)
+        root.addWidget(self.progress)
+        root.addWidget(self.status)
 
-        self.ai_status_label = QLabel(
-            "AI uses the original email as context."
-        )
-        self.ai_status_label.setWordWrap(True)
-        self.ai_status_label.setStyleSheet(
-            f"font-size: 9px; color: {MUTED};"
-        )
-        ai_layout.addWidget(self.ai_status_label)
-
-        root.addWidget(self.ai_panel)
-        self.ai_panel.hide()
-
-        self._add_field_label(root, "REPLY BODY")
-
-        self.reply_body = QTextEdit()
-        self.reply_body.setPlaceholderText(
-            "Write your reply here..."
-        )
-        self.reply_body.setMinimumHeight(180)
-        self.reply_body.setStyleSheet("""
-            QTextEdit {
-                background-color: #0B1829;
-                color: #EAF2FC;
-                border: 1px solid #263B53;
-                border-radius: 9px;
-                padding: 10px;
-                font-size: 11px;
-                selection-background-color: #24618A;
-            }
-            QTextEdit:focus {
-                border: 1px solid #3477A5;
-            }
-        """)
-        root.addWidget(self.reply_body, 1)
-
-        self.status_label = QLabel(
-            "Review the recipient, subject, and reply before proceeding."
-        )
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(
-            f"font-size: 10px; color: {MUTED};"
-        )
-        root.addWidget(self.status_label)
-
-        # Footer actions.
-        button_row = QHBoxLayout()
-        button_row.addStretch(1)
-
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.clicked.connect(self.reject)
-        self._style_button(self.cancel_button)
-        button_row.addWidget(self.cancel_button)
-
-        self.save_button = QPushButton("Save to Gmail Drafts")
-        self.save_button.clicked.connect(
-            self._save_draft
-        )
-        self._style_button(self.save_button, primary=True)
-        button_row.addWidget(self.save_button)
-
-        self.send_button = QPushButton("Send Reply")
-        self.send_button.clicked.connect(
-            self._confirm_and_send
-        )
-        self._style_button(self.send_button, primary=True)
-        button_row.addWidget(self.send_button)
-
-        root.addLayout(button_row)
-
-    @staticmethod
-    def _add_field_label(layout, text):
-        label = QLabel(text)
-        label.setStyleSheet(
-            "font-size: 9px; font-weight: 850; "
-            "letter-spacing: 1px; color: #8299B3;"
-        )
-        layout.addWidget(label)
-
-    @staticmethod
-    def _style_button(button, primary=False):
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setMinimumHeight(36)
-
-        if primary:
-            button.setStyleSheet("""
-                QPushButton {
-                    background-color: #1769A5;
-                    color: white;
-                    border: none;
-                    border-radius: 8px;
-                    padding: 8px 14px;
-                    font-size: 10px;
-                    font-weight: 750;
-                }
-                QPushButton:hover { background-color: #207DBE; }
-                QPushButton:disabled {
-                    background-color: #26364A;
-                    color: #71849A;
-                }
-            """)
-        else:
-            button.setStyleSheet("""
-                QPushButton {
-                    background-color: #172A40;
-                    color: #C8D7E8;
-                    border: 1px solid #30465E;
-                    border-radius: 8px;
-                    padding: 8px 14px;
-                    font-size: 10px;
-                    font-weight: 700;
-                }
-                QPushButton:hover {
-                    background-color: #203B57;
-                    color: white;
-                }
-                QPushButton:disabled {
-                    color: #71849A;
-                    background-color: #172538;
-                }
-            """)
-
-    # ---------------------------------------------------------
-    # TEMPLATES
-    # ---------------------------------------------------------
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.cancel_button = cancel
+        save = QPushButton("Save to Gmail Drafts")
+        save.setObjectName("Primary")
+        save.clicked.connect(self._save_draft)
+        self.save_button = save
+        footer.addWidget(cancel)
+        footer.addWidget(save)
+        root.addLayout(footer)
 
     def _load_templates(self):
-        self.template_combo.blockSignals(True)
+        self.templates = []
         self.template_combo.clear()
-        self.template_combo.addItem(
-            "Choose a saved template...",
-            None,
-        )
-
+        self.template_combo.addItem("Choose a saved template...", None)
         try:
-            templates = (
-                self.database.get_email_templates()
-                if self.database is not None
-                else []
-            )
-
-            for template in templates:
-                self.template_combo.addItem(
-                    str(
-                        template.get("template_name")
-                        or "Untitled template"
-                    ),
-                    template,
-                )
-
-            if not templates:
-                self.template_combo.setToolTip(
-                    "No saved email templates are available."
-                )
-
+            self.templates = self.database.get_email_templates() if self.database else []
         except Exception as error:
-            self.status_label.setText(
-                f"Could not load saved templates: {error}"
-            )
+            self.status.setText(f"Could not load saved templates: {error}")
+        for item in self.templates:
+            self.template_combo.addItem(str(item.get("template_name") or "Untitled Template"), item.get("id"))
 
-        self.template_combo.blockSignals(False)
+    def _load_thread_context(self):
+        thread_id = str(self.original_message.get("gmail_thread_id") or "")
+        try:
+            store = UniversityMessageStore(self.database)
+            self.thread_messages = [m for m in store.get_messages() if str(m.get("gmail_thread_id") or "") == thread_id]
+        except Exception:
+            self.thread_messages = []
+        if not self.thread_messages:
+            self.thread_messages = [self.original_message]
 
-    def _on_template_selected(self, index):
-        template = self.template_combo.itemData(index)
-
-        if not isinstance(template, dict):
+    def _discover_models(self):
+        if self.busy or any(w.isRunning() for w in self.workers):
             return
-
-        self.mode_combo.blockSignals(True)
-        self.mode_combo.setCurrentIndex(
-            self.mode_combo.findData("template")
-        )
-        self.mode_combo.blockSignals(False)
-
-        self.ai_panel.hide()
-
-        template_body = str(
-            template.get("body") or ""
-        ).strip()
-
-        if not template_body:
-            self.status_label.setText(
-                "The selected template has no body."
-            )
-            return
-
-        # Preserve the original conversation subject.
-        self.subject_input.setText(
-            _reply_subject(self.original_subject)
-        )
-
-        self.reply_body.setPlainText(template_body)
-
-        self.status_label.setText(
-            "Template loaded. Adapt its content to the original conversation."
-        )
-
-    def _on_mode_changed(self, _index):
-        mode = self.mode_combo.currentData()
-        self.ai_panel.setVisible(mode == "ai")
-
-        if mode == "manual":
-            self.status_label.setText(
-                "Manual composition selected."
-            )
-
-        elif mode == "template":
-            self.status_label.setText(
-                "Choose a saved template from the template selector."
-            )
-
-        elif mode == "ai":
-            self.status_label.setText(
-                "Provide instructions and generate a context-aware reply."
-            )
-
-    # ---------------------------------------------------------
-    # OLLAMA
-    # ---------------------------------------------------------
-
-    def _refresh_models(self):
-        if (
-            self.model_worker is not None
-            and self.model_worker.isRunning()
-        ):
-            return
-
+        worker = _ModelWorker(self)
+        worker.completed.connect(self._models_loaded)
+        worker.failed.connect(lambda error: self.status.setText(f"Model discovery failed: {error}"))
+        worker.finished.connect(lambda current=worker: self._release_worker(current))
+        self.workers.append(worker)
         self.refresh_models_button.setEnabled(False)
-        self.model_combo.clear()
-        self.model_combo.addItem("Discovering models...")
-
-        worker = ModelDiscoveryWorker(self)
-        self.model_worker = worker
-
-        worker.completed.connect(self._on_models_loaded)
-        worker.failed.connect(self._on_models_failed)
-        worker.finished.connect(
-            self._on_model_worker_finished
-        )
-
         worker.start()
 
-    def _on_models_loaded(self, models):
+    def _models_loaded(self, models):
+        current = self.model_combo.currentText().strip()
         self.model_combo.clear()
+        self.model_combo.addItems(models or [])
+        preferred = "qwen3.5:0.8b"
+        target = preferred if preferred in (models or []) else current
+        index = self.model_combo.findText(target) if target else -1
+        if index < 0 and models:
+            index = 0
+        if index >= 0:
+            self.model_combo.setCurrentIndex(index)
+        if not models:
+            self.status.setText("No installed Ollama generation models found. AI actions are unavailable.")
+        elif preferred not in models:
+            self.status.setText(f"{preferred} is not installed; selected {self.model_combo.currentText()} instead.")
 
-        if models:
-            self.model_combo.addItems(models)
+    def _release_worker(self, worker):
+        if worker in self.workers:
+            self.workers.remove(worker)
+        worker.deleteLater()
+        self.refresh_models_button.setEnabled(not self.busy)
 
-            if "qwen3:4b" in models:
-                self.model_combo.setCurrentText("qwen3:4b")
-
-            self.ai_status_label.setText(
-                f"{len(models)} local generation model(s) available."
-            )
+    def _apply_method(self):
+        self.template_label.setVisible(self.method == "template")
+        self.template_combo.setVisible(self.method == "template")
+        self.model_label.setVisible(self.method == "ai")
+        self.model_combo.setVisible(self.method == "ai")
+        self.refresh_models_button.setVisible(self.method == "ai")
+        self.generate_button.setVisible(self.method == "ai")
+        if self.method == "manual":
+            self.status.setText("Write your reply. Use Enhance for optional AI proofreading.")
+        elif self.method == "template":
+            self.status.setText("Choose a saved template. You can edit it and use Enhance.")
         else:
-            self.model_combo.addItem(
-                "No generation models found"
-            )
-            self.ai_status_label.setText(
-                "No Ollama generation models are installed."
-            )
+            self.status.setText("Generate a contextual reply, then review and edit it before saving.")
 
-    def _on_models_failed(self, error):
-        self.model_combo.clear()
-        self.model_combo.addItem("Ollama unavailable")
+    def _template_selected(self, index):
+        if self.method != "template" or index < 0:
+            return
+        template_id = self.template_combo.itemData(index)
+        if template_id is None:
+            return
+        template = next((t for t in self.templates if str(t.get("id")) == str(template_id)), None)
+        if template:
+            self.body_input.setPlainText(str(template.get("body") or ""))
+            self.status.setText(f"Loaded template: {template.get('template_name', 'Untitled')}. Edit before saving.")
 
-        self.ai_status_label.setText(
-            f"Could not retrieve Ollama models: {error}"
+    def _thread_prompt(self):
+        parts = []
+        for item in self.thread_messages:
+            parts.append(
+                f"FROM: {item.get('sender', '')}\nSUBJECT: {item.get('subject', '')}\nMESSAGE:\n{item.get('body') or item.get('snippet') or ''}"
+            )
+        return "\n\n--- CONVERSATION MESSAGE ---\n\n".join(parts)
+
+    def _start_ai(self, mode):
+        if self.busy:
+            return
+        model = self.model_combo.currentText().strip()
+        if not model:
+            self.status.setText("No Ollama model is selected. Refresh installed models.")
+            return
+        subject = self.subject_input.text().strip()
+        body = self.body_input.toPlainText().strip()
+        if mode == "enhance" and not body:
+            self.status.setText("Write a reply before using Enhance.")
+            return
+        instructions = (
+            "Write a professional, concise reply to the incoming university email below. "
+            "Use only facts in the thread. Do not invent names, dates, programs, agreements, or commitments. "
+            "If information is missing, ask a question or use a clear placeholder. Keep the subject as a reply.\n\n"
+            + self._thread_prompt()
         )
-
-    def _on_model_worker_finished(self):
-        self.refresh_models_button.setEnabled(True)
-
-        worker = self.model_worker
-        self.model_worker = None
-
-        if worker is not None:
-            worker.deleteLater()
-
-        self._finish_deferred_close_if_idle()
+        worker = _AIWorker(model, mode, instructions, subject, body, self)
+        worker.completed.connect(lambda result, action=mode, old=body: self._ai_completed(result, action, old))
+        worker.failed.connect(lambda error: self._finish_busy(f"AI operation failed: {error}"))
+        worker.finished.connect(lambda current=worker: self._release_worker(current))
+        self.workers.append(worker)
+        self._set_busy(True, "Ollama is preparing your reply..." if mode == "write" else "Checking grammar and improving clarity...")
+        worker.start()
 
     def _generate_reply(self):
-        if self._has_running_worker():
+        self._start_ai("write")
+
+    def _enhance(self):
+        self._start_ai("enhance")
+
+    def _ai_completed(self, result, mode, original_body):
+        revised = str(result.get("body") or "").strip() if isinstance(result, dict) else ""
+        self._set_busy(False)
+        if not revised:
+            self.status.setText("AI returned no usable message. Your original text is unchanged.")
             return
-
-        model_name = self.model_combo.currentText().strip()
-
-        if not model_name or model_name in {
-            "Ollama unavailable",
-            "No generation models found",
-            "Discovering models...",
-        }:
-            self.ai_status_label.setText(
-                "Select an installed Ollama generation model."
-            )
+        if revised == original_body.strip():
+            self.status.setText("No changes were needed. Your reply is already clear.")
             return
+        title = "Review AI Enhancement" if mode == "enhance" else "Review Generated Reply"
+        review = AIReviewDialog(original_body, revised, title, self)
+        if review.exec() == QDialog.DialogCode.Accepted:
+            self.body_input.setPlainText(revised)
+            self.status.setText("AI suggestion accepted. You can continue editing before saving.")
+        else:
+            self.status.setText("Original message retained. No AI changes were applied.")
 
-        instructions = self.ai_instructions.text().strip()
+    def _set_busy(self, value, message=""):
+        self.busy = value
+        self.progress.setVisible(value)
+        self.save_button.setEnabled(not value)
+        self.cancel_button.setEnabled(not value)
+        self.enhance_button.setEnabled(not value)
+        self.generate_button.setEnabled(not value)
+        self.refresh_models_button.setEnabled(not value)
+        if message:
+            self.status.setText(message)
 
-        if not instructions:
-            instructions = (
-                "Write a professional, concise, context-aware reply. "
-                "Respond directly to the sender's message. "
-                "Do not invent facts or commitments."
-            )
-
-        original_sender = self.original_message.get(
-            "sender", ""
-        )
-
-        original_body = (
-            self.original_message.get("body")
-            or self.original_message.get("snippet")
-            or ""
-        )
-
-        full_instructions = f"""
-Write a reply to this original university email.
-
-ORIGINAL SENDER:
-{original_sender}
-
-ORIGINAL SUBJECT:
-{self.original_subject}
-
-ORIGINAL MESSAGE:
-{original_body}
-
-USER'S REPLY INSTRUCTIONS:
-{instructions}
-
-Requirements:
-- Write as the recipient of the original email.
-- Be professional, concise, and specific.
-- Respond to the sender's actual questions where possible.
-- Do not invent facts, dates, promises, or commitments.
-- If information is missing, do not guess.
-- Return a suitable email subject and complete reply body.
-"""
-
-        self.generate_button.setEnabled(False)
-        self.save_button.setEnabled(False)
-        self.send_button.setEnabled(False)
-
-        self.ai_status_label.setText(
-            f"Generating reply with {model_name}..."
-        )
-
-        worker = ReplyGenerationWorker(
-            full_instructions,
-            model_name,
-            self,
-        )
-
-        self.ai_worker = worker
-
-        worker.completed.connect(
-            self._on_reply_generated
-        )
-        worker.failed.connect(
-            self._on_reply_generation_failed
-        )
-        worker.finished.connect(
-            self._on_ai_worker_finished
-        )
-
-        worker.start()
-
-    def _on_reply_generated(self, result):
-        generated_body = str(
-            result.get("body") or ""
-        ).strip()
-
-        if not generated_body:
-            self.ai_status_label.setText(
-                "Generation returned an empty reply."
-            )
-            return
-
-        # Never replace the original thread subject with an AI subject.
-        self.subject_input.setText(
-            _reply_subject(self.original_subject)
-        )
-
-        self.reply_body.setPlainText(generated_body)
-
-        self.ai_status_label.setText(
-            "Reply generated. Review and edit it before proceeding."
-        )
-
-        self.status_label.setText(
-            "AI reply generated. No email has been sent."
-        )
-
-    def _on_reply_generation_failed(self, error):
-        self.ai_status_label.setText(
-            f"AI generation failed: {error}"
-        )
-
-    def _on_ai_worker_finished(self):
-        worker = self.ai_worker
-        self.ai_worker = None
-
-        self.generate_button.setEnabled(True)
-        self.save_button.setEnabled(True)
-        self.send_button.setEnabled(True)
-
-        if worker is not None:
-            worker.deleteLater()
-
-        self._finish_deferred_close_if_idle()
-
-    # ---------------------------------------------------------
-    # GMAIL VALIDATION
-    # ---------------------------------------------------------
-
-    def _collect_reply_arguments(self):
-        recipient = self.recipient_input.text().strip()
-        subject = self.subject_input.text().strip()
-        body = self.reply_body.toPlainText().strip()
-
-        if not recipient or "@" not in recipient:
-            raise ValueError(
-                "The original sender does not contain a valid email address."
-            )
-
-        if not self.thread_id:
-            raise ValueError(
-                "The original Gmail thread ID is missing. "
-                "A threaded reply cannot be created."
-            )
-
-        if not body:
-            raise ValueError(
-                "Write a reply before proceeding."
-            )
-
-        if not subject:
-            raise ValueError(
-                "The reply subject cannot be empty."
-            )
-
-        return {
-            "to": recipient,
-            "subject": _reply_subject(subject),
-            "body": body,
-            "thread_id": self.thread_id,
-            "headers": self.reply_headers,
-        }
-
-    # ---------------------------------------------------------
-    # SAVE DRAFT
-    # ---------------------------------------------------------
+    def _finish_busy(self, message):
+        self._set_busy(False)
+        self.status.setText(message)
 
     def _save_draft(self):
-        if self._has_running_worker():
+        if self.busy:
             return
-
-        try:
-            arguments = self._collect_reply_arguments()
-        except ValueError as error:
-            self.status_label.setText(str(error))
+        to_address = self.to_input.text().strip()
+        subject = self.subject_input.text().strip()
+        body = self.body_input.toPlainText().strip()
+        msg = self.original_message
+        thread_id = str(msg.get("gmail_thread_id") or "").strip()
+        message_id = str(msg.get("gmail_message_id") or "").strip()
+        headers = msg.get("headers") if isinstance(msg.get("headers"), dict) else {}
+        if not all((to_address, subject, body, thread_id, message_id)):
+            self.status.setText("Recipient, subject, message body, and original Gmail IDs are required.")
             return
-
-        self._send_requested = False
-        self._start_create_draft(arguments)
-
-    # ---------------------------------------------------------
-    # SEND REPLY
-    # ---------------------------------------------------------
-
-    def _confirm_and_send(self):
-        if self._has_running_worker():
-            return
-
-        try:
-            arguments = self._collect_reply_arguments()
-        except ValueError as error:
-            self.status_label.setText(str(error))
-            return
-
-        confirmation = ReplyConfirmationDialog(
-            recipient=arguments["to"],
-            subject=arguments["subject"],
-            parent=self,
-        )
-
-        if confirmation.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        self._send_requested = True
-        self._start_create_draft(arguments)
-
-    # ---------------------------------------------------------
-    # GMAIL WORKER LIFECYCLE
-    # ---------------------------------------------------------
-
-    def _start_create_draft(self, arguments):
-        self._gmail_pending_action = None
-        self._created_draft = None
-
-        self._set_busy(True)
-
-        self.status_label.setText(
-            "Creating the reply in Gmail Drafts..."
-        )
-
-        worker = GmailWorker(
-            "create_draft",
-            arguments,
-            self,
-        )
-
-        self.gmail_worker = worker
-
-        worker.operation_succeeded.connect(
-            self._on_gmail_operation_succeeded
-        )
-        worker.operation_failed.connect(
-            self._on_gmail_operation_failed
-        )
-        worker.finished.connect(
-            self._on_gmail_worker_finished
-        )
-
+        args = {
+            "to": to_address,
+            "subject": subject,
+            "body": body,
+            "thread_id": thread_id,
+            "original_message_id": message_id,
+            "original_headers": headers,
+        }
+        worker = _SaveWorker(args, self)
+        worker.completed.connect(self._draft_saved)
+        worker.failed.connect(lambda error: self._finish_busy(f"Could not create Gmail draft: {error}"))
+        worker.finished.connect(lambda current=worker: self._release_worker(current))
+        self.workers.append(worker)
+        self._set_busy(True, "Saving reply in the original Gmail conversation...")
         worker.start()
 
-    def _start_send_draft(self, draft_id):
-        self._gmail_pending_action = None
-
-        self.status_label.setText(
-            "Sending the confirmed reply through Gmail..."
-        )
-
-        worker = GmailWorker(
-            "send_draft",
-            {"draft_id": draft_id},
-            self,
-        )
-
-        self.gmail_worker = worker
-
-        worker.operation_succeeded.connect(
-            self._on_gmail_operation_succeeded
-        )
-        worker.operation_failed.connect(
-            self._on_gmail_operation_failed
-        )
-        worker.finished.connect(
-            self._on_gmail_worker_finished
-        )
-
-        worker.start()
-
-    def _on_gmail_operation_succeeded(self, operation, result):
-        if operation == "create_draft":
-            if not isinstance(result, dict) or not result.get("id"):
-                self._gmail_pending_action = None
-                self.status_label.setText(
-                    "Gmail did not return a valid draft ID."
-                )
-                return
-
-            self._created_draft = result
-
-            # Notify the parent page so it can update its status.
-            self.draft_created.emit(result)
-
-            if self._send_requested:
-                # Wait for the create worker to finish before starting
-                # another QThread.
-                self._gmail_pending_action = "send_created_draft"
-                self.status_label.setText(
-                    "Reply draft created. Preparing the confirmed send..."
-                )
-            else:
-                self._gmail_pending_action = "close_after_save"
-                self.status_label.setText(
-                    "Reply successfully saved to Gmail Drafts."
-                )
-
-        elif operation == "send_draft":
-            if not isinstance(result, dict) or not result.get("success"):
-                self._gmail_pending_action = None
-                self.status_label.setText(
-                    "Gmail did not confirm that the reply was sent. "
-                    "The saved draft should remain available in Gmail."
-                )
-                return
-
-            self.reply_sent.emit(result)
-
-            self._gmail_pending_action = "close_after_send"
-            self.status_label.setText(
-                "Reply successfully sent."
-            )
-
-    def _on_gmail_operation_failed(self, operation, error):
-        self._gmail_pending_action = None
-
-        if operation == "create_draft":
-            self.status_label.setText(
-                f"Could not create the Gmail reply draft: {error}"
-            )
-
-        elif operation == "send_draft":
-            self.status_label.setText(
-                "The reply draft was created, but Gmail could not "
-                f"confirm sending it: {error}. The draft remains available."
-            )
-
-    def _on_gmail_worker_finished(self):
-        worker = self.gmail_worker
-        self.gmail_worker = None
-
-        if worker is not None:
-            worker.deleteLater()
-
-        pending_action = self._gmail_pending_action
-        self._gmail_pending_action = None
-
-        if pending_action == "send_created_draft":
-            draft = self._created_draft or {}
-            draft_id = str(draft.get("id") or "").strip()
-
-            if draft_id:
-                self._start_send_draft(draft_id)
-                return
-
-            self._set_busy(False)
-            self.status_label.setText(
-                "The reply draft was created, but its ID is missing. "
-                "It was not sent."
-            )
+    def _draft_saved(self, result):
+        if not isinstance(result, dict) or not result.get("id"):
+            self._finish_busy("Gmail did not confirm that the draft was created.")
             return
-
-        if pending_action in {
-            "close_after_save",
-            "close_after_send",
-        }:
-            self._set_busy(False)
-            self.accept()
-            return
-
-        self._set_busy(False)
-        self._finish_deferred_close_if_idle()
-
-    def _set_busy(self, busy):
-        self.save_button.setEnabled(not busy)
-        self.send_button.setEnabled(not busy)
-        self.cancel_button.setEnabled(not busy)
-        self.generate_button.setEnabled(not busy)
-        self.refresh_models_button.setEnabled(not busy)
-
-        self.mode_combo.setEnabled(not busy)
-        self.template_combo.setEnabled(not busy)
-        self.model_combo.setEnabled(not busy)
-
-        self.reply_body.setReadOnly(busy)
-        self.subject_input.setReadOnly(busy)
-
-    # ---------------------------------------------------------
-    # SAFE DIALOG CLOSING
-    # ---------------------------------------------------------
-
-    def _has_running_worker(self):
-        workers = (
-            self.ai_worker,
-            self.model_worker,
-            self.gmail_worker,
-        )
-
-        return any(
-            worker is not None and worker.isRunning()
-            for worker in workers
-        )
-
-    def _finish_deferred_close_if_idle(self):
-        if self._closing_when_idle and not self._has_running_worker():
-            self._closing_when_idle = False
-            self.reject()
+        self.draft_created.emit(result)
+        self._finish_busy("Reply saved successfully in the original Gmail conversation. It has not been sent.")
+        AppNotification("Reply Saved Successfully", "Your reply is saved in the original Gmail conversation as a draft. It has not been sent.", parent=self).exec()
+        self.accept()
 
     def closeEvent(self, event):
-        if self._has_running_worker():
-            self._closing_when_idle = True
-            self.status_label.setText(
-                "A background operation is still running. "
-                "The composer will close when it finishes."
-            )
+        if any(worker.isRunning() for worker in self.workers):
             event.ignore()
+            self.status.setText("Wait for the current operation to finish before closing.")
             return
-
         event.accept()
